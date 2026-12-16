@@ -19,6 +19,7 @@ import {
   OPTIMIZER_META,
   calculateFineTuneVram,
 } from '../lib/finetune';
+import { copyToClipboard } from '../lib/clipboard';
 import {
   FineTuneMethod,
   FineTuneOptimizer,
@@ -102,8 +103,8 @@ export const FineTuneCalculator: React.FC<FineTuneCalculatorProps> = ({
 
   const activeSnippet = breakdown.snippets[snippetTab];
 
-  const handleCopy = () => {
-    navigator.clipboard.writeText(activeSnippet).catch(() => {});
+  const handleCopy = async () => {
+    await copyToClipboard(activeSnippet);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   };
@@ -178,6 +179,11 @@ export const FineTuneCalculator: React.FC<FineTuneCalculatorProps> = ({
                 }}
                 className="w-full rounded-2xl border border-white/15 bg-black/50 px-3 py-2 text-xs text-white outline-none focus:border-violet-400/60"
               >
+                {!PRESET_MODELS.some((m) => m.id === selectedModel.id) && (
+                  <option value={selectedModel.id} className="bg-[#0d0a1a] text-white">
+                    {selectedModel.name} ({selectedModel.totalParamsB}B · Live HF)
+                  </option>
+                )}
                 {PRESET_MODELS.map((m) => (
                   <option key={m.id} value={m.id} className="bg-[#0d0a1a] text-white">
                     {m.name} ({m.totalParamsB}B)
@@ -551,7 +557,10 @@ export const FineTuneCalculator: React.FC<FineTuneCalculatorProps> = ({
               <button
                 key={t.id}
                 type="button"
-                onClick={() => setSnippetTab(t.id)}
+                onClick={() => {
+                  setSnippetTab(t.id);
+                  setCopied(false);
+                }}
                 className={`rounded-lg px-3 py-1 text-xs font-semibold transition ${
                   snippetTab === t.id
                     ? 'bg-violet-500/40 text-white'
@@ -576,7 +585,7 @@ export const FineTuneCalculator: React.FC<FineTuneCalculatorProps> = ({
             {copied ? (
               <>
                 <Check className="h-3.5 w-3.5 text-emerald-300" />
-                <span>Copied</span>
+                <span className="text-emerald-300">Copied!</span>
               </>
             ) : (
               <>

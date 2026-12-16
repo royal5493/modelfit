@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Terminal, Copy, Check } from 'lucide-react';
 import { ContextLength, ModelSpec, QuantCalculation } from '../types';
 import { buildRunCommands } from '../lib/calculator';
+import { copyToClipboard } from '../lib/clipboard';
 
 interface RunCommandsProps {
   model: ModelSpec;
@@ -32,21 +33,9 @@ export const RunCommands: React.FC<RunCommandsProps> = ({
   const activeCode = commands[activeTab];
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(activeCode);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // Fallback for non-HTTPS contexts
-      const textarea = document.createElement('textarea');
-      textarea.value = activeCode;
-      document.body.appendChild(textarea);
-      textarea.select();
-      document.execCommand('copy');
-      document.body.removeChild(textarea);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    }
+    await copyToClipboard(activeCode);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
   };
 
   return (

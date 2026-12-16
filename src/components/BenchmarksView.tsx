@@ -11,6 +11,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { COMMUNITY_BENCHMARKS } from '../data/benchmarks';
+import { copyToClipboard } from '../lib/clipboard';
 import { BenchmarkEntry, BenchmarkRuntime, HardwareVendor, QuantId } from '../types';
 
 type SortKey = 'tokensPerSec' | 'vramGb' | 'measuredBandwidthGbS';
@@ -169,8 +170,8 @@ export const BenchmarksView: React.FC = () => {
     event.target.value = '';
   };
 
-  const handleCopyBenchCmd = () => {
-    navigator.clipboard.writeText('python cli/modelfit_cli.py bench').catch(() => {});
+  const handleCopyBenchCmd = async () => {
+    await copyToClipboard('python cli/modelfit_cli.py bench');
     setCopiedCmd(true);
     setTimeout(() => setCopiedCmd(false), 1800);
   };
@@ -290,7 +291,7 @@ export const BenchmarksView: React.FC = () => {
             {copiedCmd ? (
               <>
                 <Check className="h-3 w-3 text-emerald-300" />
-                <span>Copied</span>
+                <span className="text-emerald-300">Copied!</span>
               </>
             ) : (
               <>

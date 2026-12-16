@@ -6,7 +6,7 @@ interface VramBreakdownBarProps {
 }
 
 export const VramBreakdownBar: React.FC<VramBreakdownBarProps> = ({ calc }) => {
-  const denom = Math.max(calc.usableVramGb, calc.totalVramGb);
+  const denom = Math.max(calc.usableVramGb, calc.totalVramGb, 0.01);
   const weightPct = (calc.weightsGb / denom) * 100;
   const kvPct = (calc.kvCacheGb / denom) * 100;
   const overheadPct = (calc.overheadGb / denom) * 100;

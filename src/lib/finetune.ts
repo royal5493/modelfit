@@ -64,6 +64,14 @@ export const OPTIMIZER_META: Record<
   },
 };
 
+function safePositive(value: number, fallback: number): number {
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function safeNonNegative(value: number, fallback = 0): number {
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
 /**
  * Estimates the exact number of trainable LoRA parameters based on transformer architecture.
  */
@@ -72,30 +80,35 @@ export function estimateLoraTrainableParams(
   rank: LoraRank,
   targetModules: TargetModulesScope
 ): number {
-  const L = Math.max(1, model.numHiddenLayers);
-  const h = Math.max(256, model.hiddenSize);
+  const safeRank = Math.max(1, Math.floor(safePositive(rank, 16)));
+  const L = Math.max(1, Math.floor(safePositive(model.numHiddenLayers, 1)));
+  const h = Math.max(256, safePositive(model.hiddenSize, 4096));
+  const attnHeads = Math.max(1, safePositive(model.numAttentionHeads, 32));
+  const kvHeads = Math.max(1, safePositive(model.numKeyValueHeads, attnHeads));
   const headDim =
-    model.headDim || Math.round(h / Math.max(1, model.numAttentionHeads));
-  const qDim = model.numAttentionHeads * headDim;
-  const kvDim = model.numKeyValueHeads * headDim;
-  const inter = model.intermediateSize || h * 4;
+    model.headDim && Number.isFinite(model.headDim) && model.headDim > 0
+      ? model.headDim
+      : Math.max(1, Math.round(h / attnHeads));
+  const qDim = attnHeads * headDim;
+  const kvDim = kvHeads * headDim;
+  const inter = safePositive(model.intermediateSize, h * 4);
 
   if (targetModules === 'qv') {
     // q_proj: (h -> qDim), v_proj: (h -> kvDim)
-    const perLayer = rank * (h + qDim) + rank * (h + kvDim);
+    const perLayer = safeRank * (h + qDim) + safeRank * (h + kvDim);
     return L * perLayer;
   }
 
   // all-linear: q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj
   const attnPerLayer =
-    rank * (h + qDim) + // q
-    rank * (h + kvDim) + // k
-    rank * (h + kvDim) + // v
-    rank * (qDim + h); // o
+    safeRank * (h + qDim) + // q
+    safeRank * (h + kvDim) + // k
+    safeRank * (h + kvDim) + // v
+    safeRank * (qDim + h); // o
   const mlpPerLayer =
-    rank * (h + inter) + // gate
-    rank * (h + inter) + // up
-    rank * (inter + h); // down
+    safeRank * (h + inter) + // gate
+    safeRank * (h + inter) + // up
+    safeRank * (inter + h); // down
 
   return L * (attnPerLayer + mlpPerLayer);
 }
@@ -116,7 +129,11 @@ export function calculateFineTuneVram(input: FineTuneInput): FineTuneBreakdown {
     gradientCheckpointing,
   } = input;
 
-  const totalParams = model.totalParamsB * 1e9;
+  const safeUsableVramGb = safeNonNegative(usableVramGb, 0);
+  const safeMicroBatch = Math.max(1, Math.floor(safePositive(microBatchSize, 1)));
+  const safeSeqLength = Math.max(128, Math.floor(safePositive(seqLength, 2048)));
+  const safeParamsB = safePositive(model.totalParamsB, 0.1);
+  const totalParams = safeParamsB * 1e9;
   const isAdapter = method === 'lora' || method === 'qlora';
 
   const trainableParams = isAdapter
@@ -145,63 +162,75 @@ export function calculateFineTuneVram(input: FineTuneInput): FineTuneBreakdown {
   // Based on Korthikanti et al. (Megatron-LM selective activation recomputation):
   // ~ (10 + 2 * inter/h) * B * S * H * L * 2 bytes (BF16) without checkpointing.
   // Gradient checkpointing reduces activation memory by ~80% (75-85% range).
-  const L = Math.max(1, model.numHiddenLayers);
-  const H = Math.max(256, model.hiddenSize);
-  const interRatio = Math.min(6, Math.max(2, (model.intermediateSize || H * 4) / H));
+  const L = Math.max(1, Math.floor(safePositive(model.numHiddenLayers, 1)));
+  const H = Math.max(256, safePositive(model.hiddenSize, 4096));
+  const safeInter = safePositive(model.intermediateSize, H * 4);
+  const interRatio = Math.min(6, Math.max(2, safeInter / H));
   const perTokenLayerFactor = 10 + 2 * interRatio;
+  const safeVocab = Math.max(1000, Math.min(safePositive(model.vocabSize, 32000), 152064));
   // Output logits buffer (B * S * V * 2 bytes) scaled for chunked cross-entropy
-  const logitsBufferBytes = microBatchSize * seqLength * Math.min(model.vocabSize, 152064) * 2 * 0.25;
+  const logitsBufferBytes = safeMicroBatch * safeSeqLength * safeVocab * 2 * 0.25;
   const rawActivationBytes =
-    microBatchSize * seqLength * L * H * perTokenLayerFactor * 2 + logitsBufferBytes;
+    safeMicroBatch * safeSeqLength * L * H * perTokenLayerFactor * 2 + logitsBufferBytes;
 
   // Adapter methods only need to save input activations for target projections when checkpointed
   const methodActScale = method === 'full' ? 1.0 : 0.85;
   const activationsNoCkptGb = (rawActivationBytes * methodActScale) / BYTES_PER_GIB;
   const ckptReductionFactor = gradientCheckpointing ? 0.2 : 1.0; // 80% reduction
   const activationsGb = activationsNoCkptGb * ckptReductionFactor;
-  const activationSavingsGb = Math.max(0, activationsNoCkptGb - activationsGb);
+  // Always report the 80% savings from gradient checkpointing (actual when ON, potential when OFF)
+  const activationSavingsGb = Math.max(0, activationsNoCkptGb * 0.8);
 
   // 5. CUDA / PyTorch runtime & allocator fragmentation overhead
   const cudaOverheadGb =
     0.85 + Math.min(2.2, weightsGb * 0.04 + (method === 'qlora' ? 0.35 : 0.15));
 
   const totalVramGb = weightsGb + gradientsGb + optimizerGb + activationsGb + cudaOverheadGb;
-  const vramUsagePercent = usableVramGb > 0 ? (totalVramGb / usableVramGb) * 100 : 999;
+  const vramUsagePercent =
+    safeUsableVramGb > 0 ? (totalVramGb / safeUsableVramGb) * 100 : 100;
 
   let verdict: FineTuneBreakdown['verdict'];
   let statusColor: 'green' | 'yellow' | 'red';
   let statusLabel: string;
   let statusDetail: string;
 
-  if (usableVramGb > 0 && totalVramGb <= usableVramGb * 0.9) {
+  if (safeUsableVramGb > 0 && totalVramGb <= safeUsableVramGb * 0.9) {
     verdict = 'FIT';
     statusColor = 'green';
     statusLabel = 'Fits Comfortably';
-    statusDetail = `Training fits in VRAM with ${(usableVramGb - totalVramGb).toFixed(
+    statusDetail = `Training fits in VRAM with ${(safeUsableVramGb - totalVramGb).toFixed(
       1
     )} GB headroom for batching & PyTorch allocator spikes`;
-  } else if (usableVramGb > 0 && totalVramGb <= usableVramGb) {
+  } else if (safeUsableVramGb > 0 && totalVramGb <= safeUsableVramGb) {
     verdict = 'TIGHT';
     statusColor = 'yellow';
     statusLabel = 'Tight VRAM Fit';
-    statusDetail = `Only ${(usableVramGb - totalVramGb).toFixed(
+    statusDetail = `Only ${(safeUsableVramGb - totalVramGb).toFixed(
       1
     )} GB free — enable PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`;
   } else {
     verdict = 'NO_FIT';
     statusColor = 'red';
-    statusLabel = 'OOM — Exceeds VRAM';
-    const deficit = totalVramGb - usableVramGb;
-    statusDetail = `Exceeds usable VRAM by ${deficit.toFixed(1)} GB — ${
-      !gradientCheckpointing
-        ? 'enable Gradient Checkpointing first'
-        : method !== 'qlora'
-        ? 'switch to QLoRA (4-bit NF4)'
-        : 'reduce micro batch size or sequence length'
-    }`;
+    statusLabel = safeUsableVramGb <= 0 ? 'GPU Required' : 'OOM — Exceeds VRAM';
+    const deficit = Math.max(0, totalVramGb - safeUsableVramGb);
+    statusDetail =
+      safeUsableVramGb <= 0
+        ? `Fine-tuning needs ~${totalVramGb.toFixed(1)} GB VRAM — select a GPU or rent a cloud GPU`
+        : `Exceeds usable VRAM by ${deficit.toFixed(1)} GB — ${
+            !gradientCheckpointing
+              ? 'enable Gradient Checkpointing first'
+              : method !== 'qlora'
+              ? 'switch to QLoRA (4-bit NF4)'
+              : 'reduce micro batch size or sequence length'
+          }`;
   }
 
-  const snippets = buildFineTuneSnippets(input);
+  const snippets = buildFineTuneSnippets({
+    ...input,
+    usableVramGb: safeUsableVramGb,
+    microBatchSize: safeMicroBatch,
+    seqLength: safeSeqLength,
+  });
 
   return {
     weightsGb,
@@ -212,7 +241,7 @@ export function calculateFineTuneVram(input: FineTuneInput): FineTuneBreakdown {
     activationSavingsGb,
     cudaOverheadGb,
     totalVramGb,
-    usableVramGb,
+    usableVramGb: safeUsableVramGb,
     vramUsagePercent,
     trainableParamsM,
     trainablePercent,

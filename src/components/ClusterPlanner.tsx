@@ -14,6 +14,7 @@ import {
 import { HARDWARE_DATABASE } from '../data/hardware';
 import { PRESET_MODELS } from '../data/models';
 import { CONTEXT_OPTIONS, QUANT_SPECS, calculateClusterFit } from '../lib/calculator';
+import { copyToClipboard } from '../lib/clipboard';
 import {
   ContextLength,
   HardwareProfile,
@@ -63,7 +64,7 @@ export const ClusterPlanner: React.FC<ClusterPlannerProps> = ({
   const [selectedApple, setSelectedApple] = useState<HardwareProfile>(
     initialHardware.unifiedMemory
       ? initialHardware
-      : appleChips.find((h) => h.id === 'm3-ultra-192') ??
+      : appleChips.find((h) => h.id === 'm3-ultra-256') ??
           appleChips.find((h) => h.id === 'm4-max-128') ??
           appleChips[0]
   );
@@ -113,8 +114,8 @@ export const ClusterPlanner: React.FC<ClusterPlannerProps> = ({
 
   const activeCommand = calc.commands[activeCmdTab];
 
-  const handleCopy = () => {
-    navigator.clipboard.writeText(activeCommand).catch(() => {});
+  const handleCopy = async () => {
+    await copyToClipboard(activeCommand);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   };
@@ -202,17 +203,17 @@ export const ClusterPlanner: React.FC<ClusterPlannerProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => applyPresetRig('discrete', 'h100-sxm', 8, 'nvlink')}
+            onClick={() => applyPresetRig('discrete', 'h100-80', 8, 'nvlink')}
             className="glass-pill rounded-xl px-2.5 py-1 text-[11px] text-slate-200"
           >
             8× H100 SXM NVLink (640GB)
           </button>
           <button
             type="button"
-            onClick={() => applyPresetRig('apple-cluster', 'm3-ultra-192', 4, 'thunderbolt')}
+            onClick={() => applyPresetRig('apple-cluster', 'm3-ultra-256', 4, 'thunderbolt')}
             className="glass-pill rounded-xl px-2.5 py-1 text-[11px] text-amber-200"
           >
-            4× Mac Studio M3 Ultra (768GB)
+            4× Mac Studio M3 Ultra (1024GB)
           </button>
         </div>
       </div>
@@ -393,6 +394,11 @@ export const ClusterPlanner: React.FC<ClusterPlannerProps> = ({
               }}
               className="w-full rounded-2xl border border-white/15 bg-black/50 px-3.5 py-2.5 text-sm text-white outline-none focus:border-violet-400/60"
             >
+              {!PRESET_MODELS.some((m) => m.id === model.id) && (
+                <option value={model.id} className="bg-[#0d0a1a] text-white">
+                  {model.name} ({model.totalParamsB}B · Live HF)
+                </option>
+              )}
               {PRESET_MODELS.map((m) => (
                 <option key={m.id} value={m.id} className="bg-[#0d0a1a] text-white">
                   {m.name} ({m.totalParamsB}B{m.numLocalExperts ? ` · MoE ${m.activeParamsB}B active` : ''})
@@ -613,7 +619,10 @@ export const ClusterPlanner: React.FC<ClusterPlannerProps> = ({
           <div className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-black/40 p-1">
             <button
               type="button"
-              onClick={() => setActiveCmdTab('vllm')}
+              onClick={() => {
+                setActiveCmdTab('vllm');
+                setCopied(false);
+              }}
               className={`rounded-lg px-3 py-1 text-xs font-semibold transition ${
                 activeCmdTab === 'vllm'
                   ? 'bg-violet-500/40 text-white'
@@ -624,7 +633,10 @@ export const ClusterPlanner: React.FC<ClusterPlannerProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setActiveCmdTab('llamaServer')}
+              onClick={() => {
+                setActiveCmdTab('llamaServer');
+                setCopied(false);
+              }}
               className={`rounded-lg px-3 py-1 text-xs font-semibold transition ${
                 activeCmdTab === 'llamaServer'
                   ? 'bg-violet-500/40 text-white'
@@ -635,7 +647,10 @@ export const ClusterPlanner: React.FC<ClusterPlannerProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setActiveCmdTab('distributed')}
+              onClick={() => {
+                setActiveCmdTab('distributed');
+                setCopied(false);
+              }}
               className={`rounded-lg px-3 py-1 text-xs font-semibold transition ${
                 activeCmdTab === 'distributed'
                   ? 'bg-violet-500/40 text-white'
@@ -659,7 +674,7 @@ export const ClusterPlanner: React.FC<ClusterPlannerProps> = ({
             {copied ? (
               <>
                 <Check className="h-3.5 w-3.5 text-emerald-300" />
-                <span>Copied</span>
+                <span className="text-emerald-300">Copied!</span>
               </>
             ) : (
               <>

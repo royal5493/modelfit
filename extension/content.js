@@ -35,6 +35,58 @@
     'posts',
     'login',
     'join',
+    'logout',
+    'api',
+    'new',
+    'new-dataset',
+    'new-space',
+    'new-organization',
+    'hardware',
+    'endpoints',
+    'inference-endpoints',
+    'inference-providers',
+    'hub',
+    'learn',
+    'course',
+    'support',
+    'security',
+    'terms-of-service',
+    'privacy',
+    'brand',
+    'careers',
+    'subscribe',
+    'oauth',
+    'avatars',
+    'front',
+    'resolve',
+  ]);
+
+  const RESERVED_SECOND_SEGMENTS = new Set([
+    'settings',
+    'collections',
+    'activity',
+    'likes',
+    'following',
+    'followers',
+    'upvotes',
+    'papers',
+    'posts',
+    'spaces',
+    'datasets',
+    'models',
+    'notifications',
+    'billing',
+  ]);
+
+  const VALID_MODEL_SUBROUTES = new Set([
+    'tree',
+    'blob',
+    'discussions',
+    'community',
+    'commit',
+    'commits',
+    'raw',
+    'resolve',
   ]);
 
   const BYTES_PER_GIB = 1024 ** 3;
@@ -42,13 +94,25 @@
   let lastRenderedUrl = '';
   let cachedProfile = { ...DEFAULT_PROFILE };
 
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
   function extractRepoId(pathname) {
-    const parts = pathname.split('/').filter(Boolean);
+    const cleanPath = String(pathname || '').split('?')[0].split('#')[0];
+    const parts = cleanPath.split('/').filter(Boolean);
     if (parts.length < 2) return null;
     if (IGNORED_PREFIXES.has(parts[0].toLowerCase())) return null;
-    // Ignore non-repo subroutes on orgs or user profiles
-    const reservedSecond = new Set(['settings', 'collections', 'activity', 'likes', 'following']);
-    if (reservedSecond.has(parts[1].toLowerCase())) return null;
+    if (RESERVED_SECOND_SEGMENTS.has(parts[1].toLowerCase())) return null;
+    // If there is a 3rd segment (e.g. /owner/repo/tree/main), only allow known model repo subroutes
+    if (parts.length >= 3 && !VALID_MODEL_SUBROUTES.has(parts[2].toLowerCase())) {
+      return null;
+    }
     return `${parts[0]}/${parts[1]}`;
   }
 
@@ -110,21 +174,26 @@
   }
 
   function evaluateFit(model, profile, contextLength = 8192) {
+    const safeVram = Number.isFinite(Number(profile.vramGb)) ? Math.max(0, Number(profile.vramGb)) : 0;
+    const safeRam = Number.isFinite(Number(profile.ramGb)) ? Math.max(0, Number(profile.ramGb)) : 16;
+    const safeBw = Number.isFinite(Number(profile.bandwidthGbS)) ? Math.max(0, Number(profile.bandwidthGbS)) : 60;
+    const safeCtx = Number.isFinite(Number(contextLength)) && Number(contextLength) > 0 ? Number(contextLength) : 8192;
+
     const usableRatio = profile.unifiedMemory ? 0.75 : 0.96;
-    const usableVram = profile.vramGb * usableRatio;
-    const usableRam = profile.unifiedMemory ? 0 : profile.ramGb * 0.72;
-    const effGpuBw = profile.bandwidthGbS * (profile.unifiedMemory ? 0.74 : 0.7);
+    const usableVram = safeVram * usableRatio;
+    const usableRam = profile.unifiedMemory ? 0 : safeRam * 0.72;
+    const effGpuBw = safeBw * (profile.unifiedMemory ? 0.74 : 0.7);
     const effRamBw = 60 * 0.62;
 
     const kvBytes =
       model.kvLoraRank > 0
-        ? model.numHiddenLayers * (model.kvLoraRank + model.qkRopeHeadDim) * contextLength * 2
-        : 2 * model.numHiddenLayers * model.numKeyValueHeads * model.headDim * contextLength * 2;
+        ? model.numHiddenLayers * (model.kvLoraRank + model.qkRopeHeadDim) * safeCtx * 2
+        : 2 * model.numHiddenLayers * model.numKeyValueHeads * model.headDim * safeCtx * 2;
     const kvGb = kvBytes / BYTES_PER_GIB;
 
     const rows = QUANTS.map((q) => {
       const weightsGb = (model.totalParamsB * 1e9 * q.bpw) / 8 / BYTES_PER_GIB;
-      const overheadGb = 0.5 + Math.min(2.4, 0.045 * weightsGb + (contextLength / 131072) * 0.45);
+      const overheadGb = 0.5 + Math.min(2.4, 0.045 * weightsGb + (safeCtx / 131072) * 0.45);
       const totalGb = weightsGb + kvGb + overheadGb;
 
       const activeWeightGb = (model.activeParamsB * 1e9 * q.bpw) / 8 / BYTES_PER_GIB;
@@ -205,24 +274,25 @@
     }
 
     const best = state.best;
+    const safeGpuName = escapeHtml(cachedProfile.gpuName || 'Your GPU');
     let cls = 'modelfit-badge--oom';
-    let prefix = `OOM on ${cachedProfile.gpuName}`;
+    let prefix = `OOM on ${safeGpuName}`;
     if (best.verdict === 'FIT') {
       cls = 'modelfit-badge--fit';
-      prefix = `⚡ Fits ${cachedProfile.gpuName}`;
+      prefix = `⚡ Fits ${safeGpuName}`;
     } else if (best.verdict === 'TIGHT') {
       cls = 'modelfit-badge--tight';
-      prefix = `⚡ Tight on ${cachedProfile.gpuName}`;
+      prefix = `⚡ Tight on ${safeGpuName}`;
     } else if (best.verdict === 'OFFLOAD') {
       cls = 'modelfit-badge--offload';
-      prefix = `⚡ Hybrid ${cachedProfile.gpuName}`;
+      prefix = `⚡ Hybrid ${safeGpuName}`;
     }
 
     const speedPart = best.tokS > 0 ? ` · ~${Math.round(best.tokS)} tok/s` : '';
     wrap.innerHTML = `
-      <a class="modelfit-badge ${cls}" href="${href}" target="_blank" rel="noreferrer" title="Open full VRAM breakdown & run commands in ModelFit">
+      <a class="modelfit-badge ${cls}" href="${escapeHtml(href)}" target="_blank" rel="noreferrer" title="Open full VRAM breakdown & run commands in ModelFit">
         <span class="modelfit-badge__dot"></span>
-        <span>${prefix} · <span class="modelfit-badge__quant">${best.quant}</span></span>
+        <span>${prefix} · <span class="modelfit-badge__quant">${escapeHtml(best.quant)}</span></span>
         <span class="modelfit-badge__meta">(${best.totalGb.toFixed(1)} GB${speedPart})</span>
       </a>
     `;

@@ -21,6 +21,7 @@ import { ReverseSearch } from './components/ReverseSearch';
 import { FineTuneCalculator } from './components/FineTuneCalculator';
 import { ClusterPlanner } from './components/ClusterPlanner';
 import { BenchmarksView } from './components/BenchmarksView';
+import { BeginnerGuideModal } from './components/BeginnerGuideModal';
 
 function guessBandwidthFromVram(vramGb: number): number {
   if (vramGb >= 48) return 960;
@@ -54,6 +55,7 @@ export function App() {
   const [kvDtype, setKvDtype] = useState<KvCacheDtype>('FP16');
   const [userQuantId, setUserQuantId] = useState<QuantId | null>(null);
   const [cliModalOpen, setCliModalOpen] = useState<boolean>(false);
+  const [guideModalOpen, setGuideModalOpen] = useState<boolean>(false);
 
   // Hydrate initial state from URL query params (?model=...&vram=...&ram=...&bw=...&context=...&mode=...)
   useEffect(() => {
@@ -81,15 +83,16 @@ export function App() {
       }
     }
 
-    const vramParam = Number(params.get('vram'));
-    if (Number.isFinite(vramParam) && vramParam > 0) {
+    const vramRaw = params.get('vram');
+    const vramParam = vramRaw !== null ? Number(vramRaw) : Number.NaN;
+    if (Number.isFinite(vramParam) && vramParam >= 0) {
       setIsCustomMode(true);
-      setCustomVramGb(Math.min(192, Math.max(4, Math.round(vramParam))));
+      setCustomVramGb(Math.min(192, Math.max(0, Math.round(vramParam))));
       const bwParam = Number(params.get('bw') ?? params.get('bandwidth'));
       if (Number.isFinite(bwParam) && bwParam >= 50) {
         setCustomBandwidthGbS(Math.min(3400, Math.max(100, Math.round(bwParam))));
       } else {
-        setCustomBandwidthGbS(guessBandwidthFromVram(vramParam));
+        setCustomBandwidthGbS(vramParam === 0 ? 100 : guessBandwidthFromVram(vramParam));
       }
     }
 
@@ -176,6 +179,7 @@ export function App() {
         mode={mode}
         onChangeMode={setMode}
         onOpenCliModal={() => setCliModalOpen(true)}
+        onOpenGuideModal={() => setGuideModalOpen(true)}
         gpuCountInDb={HARDWARE_DATABASE.length}
         presetModelCount={PRESET_MODELS.length}
       />
@@ -355,6 +359,9 @@ export function App() {
           </span>
         </footer>
       </main>
+
+      {/* Plain-English Beginner Guide Modal */}
+      <BeginnerGuideModal open={guideModalOpen} onClose={() => setGuideModalOpen(false)} />
 
       {/* CLI Companion Modal */}
       {cliModalOpen && (

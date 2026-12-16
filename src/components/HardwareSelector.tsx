@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Cpu, Sliders, Search, MemoryStick, Gauge, Check } from 'lucide-react';
+import { Cpu, Sliders, Search, MemoryStick, Gauge, Check, HelpCircle } from 'lucide-react';
 import { HARDWARE_CATEGORIES, HARDWARE_DATABASE } from '../data/hardware';
 import { HardwareProfile } from '../types';
 
@@ -94,6 +94,20 @@ export const HardwareSelector: React.FC<HardwareSelectorProps> = ({
         </div>
       </div>
 
+      {/* Beginner-friendly GPU finder helper tip */}
+      <div className="mb-3.5 flex items-start gap-2 rounded-2xl border border-violet-400/20 bg-violet-500/[0.07] px-3 py-2 text-[11px] text-slate-300">
+        <HelpCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
+        <span>
+          <strong className="text-white">Don&apos;t know your GPU?</strong>{' '}
+          <span className="text-slate-200">Windows:</span> Press{' '}
+          <kbd className="rounded bg-black/50 px-1 py-0.5 font-mono text-[10px] text-amber-200">
+            Ctrl+Shift+Esc
+          </kbd>{' '}
+          → Performance → GPU · <span className="text-slate-200">Mac:</span>  → About This Mac ·{' '}
+          <span className="text-slate-200">No GPU?</span> Use <strong>Custom → 0 GB</strong>.
+        </span>
+      </div>
+
       {!isCustomMode ? (
         <>
           {/* Search + Category Pills */}
@@ -181,11 +195,13 @@ export const HardwareSelector: React.FC<HardwareSelectorProps> = ({
                 <MemoryStick className="h-3.5 w-3.5 text-amber-300" />
                 Custom GPU VRAM
               </span>
-              <span className="font-mono font-bold text-amber-200">{customVramGb} GB</span>
+              <span className="font-mono font-bold text-amber-200">
+                {customVramGb === 0 ? '0 GB (CPU-only)' : `${customVramGb} GB`}
+              </span>
             </div>
             <input
               type="range"
-              min={4}
+              min={0}
               max={192}
               step={2}
               value={customVramGb}
@@ -193,7 +209,7 @@ export const HardwareSelector: React.FC<HardwareSelectorProps> = ({
               className="glass-slider w-full"
             />
             <div className="mt-1 flex justify-between font-mono text-[10px] text-slate-500">
-              <span>4 GB</span>
+              <span>0 GB (CPU)</span>
               <span>24 GB</span>
               <span>64 GB</span>
               <span>128 GB</span>

@@ -223,7 +223,9 @@ export const FitMatrix: React.FC<FitMatrixProps> = ({
                       {r.totalVramGb.toFixed(2)} GB
                     </div>
                     <div className="text-[10px] text-slate-400">
-                      {Math.round(r.vramUsagePercent)}% of usable VRAM
+                      {r.usableVramGb > 0
+                        ? `${Math.round(r.vramUsagePercent)}% of usable VRAM`
+                        : 'CPU-only (0 GB VRAM)'}
                     </div>
                   </td>
 

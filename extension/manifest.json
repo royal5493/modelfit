@@ -18,6 +18,18 @@
       "matches": [
         "https://huggingface.co/*/*"
       ],
+      "exclude_matches": [
+        "https://huggingface.co/datasets/*",
+        "https://huggingface.co/spaces/*",
+        "https://huggingface.co/docs/*",
+        "https://huggingface.co/settings/*",
+        "https://huggingface.co/models",
+        "https://huggingface.co/models?*",
+        "https://huggingface.co/blog/*",
+        "https://huggingface.co/papers/*",
+        "https://huggingface.co/collections/*",
+        "https://huggingface.co/organizations/*"
+      ],
       "css": [
         "badge.css"
       ],

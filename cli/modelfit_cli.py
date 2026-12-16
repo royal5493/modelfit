@@ -688,11 +688,55 @@ def detect_hardware() -> HardwareInfo:
     )
 
 
+RESERVED_HF_PREFIXES = {
+    "datasets",
+    "spaces",
+    "docs",
+    "blog",
+    "models",
+    "tasks",
+    "settings",
+    "organizations",
+    "pricing",
+    "enterprise",
+    "chat",
+    "papers",
+    "collections",
+    "posts",
+    "login",
+    "join",
+    "api",
+}
+
+
+def _safe_non_negative(value: float, fallback: float = 0.0) -> float:
+    try:
+        v = float(value)
+        return v if math.isfinite(v) and v >= 0.0 else fallback
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _safe_positive(value: float, fallback: float) -> float:
+    try:
+        v = float(value)
+        return v if math.isfinite(v) and v > 0.0 else fallback
+    except (TypeError, ValueError):
+        return fallback
+
+
 def parse_repo_id(raw: str) -> str:
     s = raw.strip()
-    m = re.search(r"huggingface\.co/([a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+)", s)
+    m = re.search(r"huggingface\.co/([a-zA-Z0-9._-]+)/([a-zA-Z0-9._-]+)", s)
     if m:
-        return m.group(1).removesuffix(".git")
+        owner, repo = m.group(1), m.group(2).removesuffix(".git")
+        if owner.lower() in RESERVED_HF_PREFIXES:
+            return ""
+        return f"{owner}/{repo}"
+    if "/" in s:
+        owner = s.split("/", 1)[0]
+        if owner.lower() in RESERVED_HF_PREFIXES:
+            return ""
     return s
 
 
@@ -801,17 +845,23 @@ def resolve_model(model_arg: str, offline: bool = False) -> ModelConfig:
 
 
 def calculate_kv_cache_gb(model: ModelConfig, context_length: int, kv_dtype: str = "FP16") -> float:
-    bpe = 2 if kv_dtype.upper() == "FP16" else 1
-    if model.kv_lora_rank and model.kv_lora_rank > 0:
-        qk_rope = model.qk_rope_head_dim or 64
-        total_bytes = model.num_hidden_layers * (model.kv_lora_rank + qk_rope) * context_length * bpe
+    safe_ctx = int(_safe_non_negative(context_length, 0.0))
+    if safe_ctx <= 0:
+        return 0.0
+    bpe = 2 if str(kv_dtype).upper() == "FP16" else 1
+    safe_layers = max(1, int(_safe_positive(model.num_hidden_layers, 1.0)))
+    if model.kv_lora_rank and _safe_positive(model.kv_lora_rank, 0.0) > 0:
+        qk_rope = _safe_non_negative(model.qk_rope_head_dim if model.qk_rope_head_dim is not None else 64, 64.0)
+        total_bytes = safe_layers * (float(model.kv_lora_rank) + qk_rope) * safe_ctx * bpe
         return total_bytes / BYTES_PER_GIB
+    safe_kv_heads = max(1, int(_safe_positive(model.num_key_value_heads, max(1, model.num_attention_heads))))
+    safe_head_dim = max(1, int(_safe_positive(model.head_dim, round(max(1, model.hidden_size) / max(1, model.num_attention_heads)))))
     total_bytes = (
         2
-        * model.num_hidden_layers
-        * model.num_key_value_heads
-        * model.head_dim
-        * context_length
+        * safe_layers
+        * safe_kv_heads
+        * safe_head_dim
+        * safe_ctx
         * bpe
     )
     return total_bytes / BYTES_PER_GIB
@@ -823,24 +873,32 @@ def compute_matrix(
     context_length: int,
     kv_dtype: str = "FP16",
 ) -> List[Dict[str, Any]]:
-    eff_gpus = 1 if hw.unified_memory else max(1, hw.gpu_count)
-    usable_vram = hw.vram_gb * eff_gpus * hw.usable_ratio
+    eff_gpus = 1 if hw.unified_memory else max(1, int(_safe_positive(hw.gpu_count, 1.0)))
+    safe_vram = _safe_non_negative(hw.vram_gb, 0.0)
+    safe_ram = _safe_non_negative(hw.system_ram_gb, 0.0)
+    safe_bw = _safe_non_negative(hw.bandwidth_gb_s, 0.0)
+    safe_usable_ratio = min(1.0, _safe_positive(hw.usable_ratio, 0.75 if hw.unified_memory else 0.96))
+    safe_ctx = max(1, int(_safe_positive(context_length, 4096.0)))
+    safe_total_params_b = _safe_positive(model.total_params_b, 0.1)
+    safe_active_params_b = min(safe_total_params_b, _safe_positive(model.active_params_b, safe_total_params_b))
+
+    usable_vram = safe_vram * eff_gpus * safe_usable_ratio
     multi_eff = 1.0 if eff_gpus == 1 else (0.88 if eff_gpus == 2 else 0.80)
-    total_bw = hw.bandwidth_gb_s * eff_gpus * multi_eff
-    usable_ram_offload = 0.0 if hw.unified_memory else hw.system_ram_gb * 0.72
-    kv_gb = calculate_kv_cache_gb(model, context_length, kv_dtype)
+    total_bw = safe_bw * eff_gpus * multi_eff
+    usable_ram_offload = 0.0 if hw.unified_memory else safe_ram * 0.72
+    kv_gb = calculate_kv_cache_gb(model, safe_ctx, kv_dtype)
     bw_eff = 0.74 if hw.unified_memory else 0.70
     eff_gpu_bw = total_bw * bw_eff
     eff_ram_bw = SYSTEM_RAM_BANDWIDTH_GB_S * SYSTEM_RAM_EFFICIENCY
-    total_layers = max(1, model.num_hidden_layers)
+    total_layers = max(1, int(_safe_positive(model.num_hidden_layers, 1.0)))
 
     rows: List[Dict[str, Any]] = []
     for q_id, bpw, note, q_score in QUANT_SPECS:
-        weights_gb = (model.total_params_b * 1e9 * bpw / 8.0) / BYTES_PER_GIB
-        overhead_gb = 0.5 + min(2.4, 0.045 * weights_gb + (context_length / 131072.0) * 0.45)
+        weights_gb = (safe_total_params_b * 1e9 * bpw / 8.0) / BYTES_PER_GIB
+        overhead_gb = 0.5 + min(2.4, 0.045 * weights_gb + (safe_ctx / 131072.0) * 0.45)
         total_gb = weights_gb + kv_gb + overhead_gb
 
-        active_weight_gb = (model.active_params_b * 1e9 * bpw / 8.0) / BYTES_PER_GIB
+        active_weight_gb = (safe_active_params_b * 1e9 * bpw / 8.0) / BYTES_PER_GIB
         active_read_gb = active_weight_gb + kv_gb * 0.35
 
         gpu_layers = total_layers
@@ -909,12 +967,15 @@ def compute_matrix(
 
 
 def pick_best_quant(matrix: List[Dict[str, Any]]) -> Dict[str, Any]:
+    if not matrix:
+        raise ValueError("Quantization matrix cannot be empty")
     return (
         next((r for r in matrix if r["verdict"] == "FIT"), None)
         or next((r for r in matrix if r["verdict"] == "TIGHT"), None)
         or next((r for r in matrix if r["verdict"] == "OFFLOAD" and r["quant"] == "Q4_K_M"), None)
         or next((r for r in matrix if r["verdict"] == "OFFLOAD"), None)
-        or matrix[3]
+        or next((r for r in matrix if r["quant"] == "Q4_K_M"), None)
+        or matrix[0]
     )
 
 
@@ -923,10 +984,12 @@ def score_model_for_hw(model: ModelConfig, best: Dict[str, Any]) -> float:
     if verdict == "NO_FIT":
         return 0.0
     tier_base = 1000.0 if verdict == "FIT" else (920.0 if verdict == "TIGHT" else 420.0)
-    param_score = math.log2(1.0 + model.total_params_b) * 42.0
-    quality_bonus = (best["quality_score"] - 70.0) * 2.5
-    speed_bonus = min(200.0, math.log2(1.0 + best["est_tok_s"]) * 34.0)
-    slow_penalty = -140.0 if best["est_tok_s"] < 5.0 else 0.0
+    safe_params = _safe_non_negative(model.total_params_b, 0.0)
+    safe_tok_s = _safe_non_negative(best.get("est_tok_s", 0.0), 0.0)
+    param_score = math.log2(1.0 + safe_params) * 42.0
+    quality_bonus = (float(best.get("quality_score", 70.0)) - 70.0) * 2.5
+    speed_bonus = min(200.0, math.log2(1.0 + safe_tok_s) * 34.0)
+    slow_penalty = -140.0 if safe_tok_s < 5.0 else 0.0
     return round(tier_base + param_score + quality_bonus + speed_bonus + slow_penalty, 1)
 
 
@@ -956,15 +1019,24 @@ def ansi(text: str, code: str, enabled: bool) -> str:
 
 def apply_hw_overrides(hw: HardwareInfo, args: argparse.Namespace) -> HardwareInfo:
     if args.vram is not None:
-        hw.vram_gb = args.vram
-        hw.gpu_name = f"Custom Override ({args.vram} GB VRAM)"
-        hw.bandwidth_gb_s = args.bandwidth or guess_bandwidth("", args.vram)
+        safe_vram = _safe_non_negative(args.vram, 0.0)
+        hw.vram_gb = safe_vram
+        hw.gpu_name = (
+            "CPU / System RAM Only (0 GB VRAM)"
+            if safe_vram == 0.0
+            else f"Custom Override ({safe_vram:g} GB VRAM)"
+        )
+        hw.bandwidth_gb_s = (
+            _safe_non_negative(args.bandwidth, SYSTEM_RAM_BANDWIDTH_GB_S)
+            if args.bandwidth is not None
+            else (SYSTEM_RAM_BANDWIDTH_GB_S if safe_vram == 0.0 else guess_bandwidth("", safe_vram))
+        )
         hw.unified_memory = False
         hw.gpu_count = 1
     if args.ram is not None:
-        hw.system_ram_gb = args.ram
+        hw.system_ram_gb = _safe_non_negative(args.ram, 0.0)
     if args.bandwidth is not None:
-        hw.bandwidth_gb_s = args.bandwidth
+        hw.bandwidth_gb_s = _safe_non_negative(args.bandwidth, 0.0)
     return hw
 
 
@@ -1521,7 +1593,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         if model.ollama_tag
         else f"ollama run hf.co/{model.repo_id}:{best['quant']}"
     )
-    gpu_layers_flag = best["gpu_layers"] if best["verdict"] == "OFFLOAD" else 999
+    gpu_layers_flag = (
+        best["gpu_layers"]
+        if best["verdict"] == "OFFLOAD"
+        else (0 if hw.vram_gb <= 0 else 999)
+    )
     print(f"  Recommended : {ansi(best['quant'], '1;33', use_color)} ({best['label']})")
     print(f"  Quick Run   : {ansi(ollama_cmd, '36', use_color)}")
     print(

@@ -24,8 +24,29 @@ interface RawHFConfig {
   text_config?: RawHFConfig;
 }
 
+const RESERVED_HF_PREFIXES = new Set([
+  'datasets',
+  'spaces',
+  'docs',
+  'blog',
+  'models',
+  'tasks',
+  'settings',
+  'organizations',
+  'pricing',
+  'enterprise',
+  'chat',
+  'papers',
+  'collections',
+  'posts',
+  'login',
+  'join',
+  'api',
+]);
+
 /**
  * Extracts a clean "owner/repo" ID from either a raw repo ID or full Hugging Face URL.
+ * Rejects non-model Hugging Face routes such as /datasets/..., /spaces/..., /docs/...
  */
 export function parseHuggingFaceRepoId(input: string): string | null {
   const trimmed = input.trim();
@@ -33,16 +54,22 @@ export function parseHuggingFaceRepoId(input: string): string | null {
 
   // Match full URL: https://huggingface.co/owner/repo/...
   const urlMatch = trimmed.match(
-    /(?:https?:\/\/)?(?:www\.)?huggingface\.co\/([a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+)/i
+    /(?:https?:\/\/)?(?:www\.)?huggingface\.co\/([a-zA-Z0-9._-]+)\/([a-zA-Z0-9._-]+)/i
   );
   if (urlMatch) {
-    return urlMatch[1].replace(/\.git$/, '');
+    const owner = urlMatch[1];
+    const repo = urlMatch[2].replace(/\.git$/, '');
+    if (RESERVED_HF_PREFIXES.has(owner.toLowerCase())) return null;
+    return `${owner}/${repo}`;
   }
 
   // Match bare owner/repo
-  const repoMatch = trimmed.match(/^([a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+)$/);
+  const repoMatch = trimmed.match(/^([a-zA-Z0-9._-]+)\/([a-zA-Z0-9._-]+)$/);
   if (repoMatch) {
-    return repoMatch[1];
+    const owner = repoMatch[1];
+    const repo = repoMatch[2].replace(/\.git$/, '');
+    if (RESERVED_HF_PREFIXES.has(owner.toLowerCase())) return null;
+    return `${owner}/${repo}`;
   }
 
   return null;

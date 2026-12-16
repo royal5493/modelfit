@@ -67,6 +67,14 @@ const SYSTEM_RAM_EFFICIENCY = 0.62;
 /** PCIe activation handoff latency penalty per token during hybrid GPU+CPU split (seconds) */
 const HYBRID_PCIE_OVERHEAD_SEC = 0.004;
 
+function safeNonNegative(value: number, fallback = 0): number {
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+function safePositive(value: number, fallback: number): number {
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
 /**
  * Computes KV Cache memory in GB (GiB), respecting GQA (num_key_value_heads)
  * and DeepSeek Multi-Head Latent Attention (MLA) when kvLoraRank is present.
@@ -76,29 +84,38 @@ export function calculateKvCacheGb(
   contextLength: number,
   kvDtype: KvCacheDtype = 'FP16'
 ): number {
+  const safeCtx = safeNonNegative(contextLength, 0);
+  if (safeCtx === 0) return 0;
+
   const bytesPerElem = kvDtype === 'FP16' ? 2 : 1;
+  const safeLayers = Math.max(1, safePositive(model.numHiddenLayers, 1));
 
   // DeepSeek V3 / R1 Multi-Head Latent Attention (MLA) compressed KV cache
-  if (model.kvLoraRank && model.kvLoraRank > 0) {
-    const qkRope = model.qkRopeHeadDim ?? 64;
+  if (model.kvLoraRank && Number.isFinite(model.kvLoraRank) && model.kvLoraRank > 0) {
+    const qkRope = safeNonNegative(model.qkRopeHeadDim ?? 64, 64);
     const totalBytes =
-      model.numHiddenLayers *
+      safeLayers *
       (model.kvLoraRank + qkRope) *
-      contextLength *
+      safeCtx *
       bytesPerElem;
     return totalBytes / BYTES_PER_GIB;
   }
 
   // Standard MHA / GQA / MQA formula:
   // 2 (K and V) * L * n_kv_heads * head_dim * ctx * bytes_per_elem
+  const safeAttnHeads = Math.max(1, safePositive(model.numAttentionHeads, 1));
+  const safeKvHeads = Math.max(1, safePositive(model.numKeyValueHeads, safeAttnHeads));
+  const safeHidden = Math.max(1, safePositive(model.hiddenSize, 4096));
   const headDim =
-    model.headDim || Math.round(model.hiddenSize / Math.max(1, model.numAttentionHeads));
+    model.headDim && Number.isFinite(model.headDim) && model.headDim > 0
+      ? model.headDim
+      : Math.max(1, Math.round(safeHidden / safeAttnHeads));
   const totalBytes =
     2 *
-    model.numHiddenLayers *
-    model.numKeyValueHeads *
+    safeLayers *
+    safeKvHeads *
     headDim *
-    contextLength *
+    safeCtx *
     bytesPerElem;
 
   return totalBytes / BYTES_PER_GIB;
@@ -108,8 +125,10 @@ export function calculateKvCacheGb(
  * Computes runtime CUDA/Metal context, compute graph buffers, and activation overhead in GB.
  */
 export function calculateOverheadGb(weightsGb: number, contextLength: number): number {
+  const safeWeights = safeNonNegative(weightsGb, 0);
+  const safeCtx = safeNonNegative(contextLength, 0);
   const baseRuntime = 0.5;
-  const activationScale = Math.min(2.4, 0.045 * weightsGb + (contextLength / 131072) * 0.45);
+  const activationScale = Math.min(2.4, 0.045 * safeWeights + (safeCtx / 131072) * 0.45);
   return baseRuntime + activationScale;
 }
 
@@ -129,35 +148,48 @@ export interface ComputeOptions {
 export function calculateFitMatrix(opts: ComputeOptions): QuantCalculation[] {
   const { model, hardware, gpuCount, systemRamGb, contextLength, kvDtype } = opts;
 
-  const effectiveGpuCount = hardware.unifiedMemory ? 1 : Math.max(1, gpuCount);
-  const totalRawVramGb = hardware.vramGb * effectiveGpuCount;
-  const usableRatio = hardware.unifiedMemory ? (hardware.usableRatio ?? 0.75) : 0.96;
+  const safeGpuCount = Math.max(1, Math.floor(safePositive(gpuCount, 1)));
+  const effectiveGpuCount = hardware.unifiedMemory ? 1 : safeGpuCount;
+  const safeVramGb = safeNonNegative(hardware.vramGb, 0);
+  const safeBandwidthGbS = safeNonNegative(hardware.bandwidthGbS, 0);
+  const safeSystemRamGb = safeNonNegative(systemRamGb, 0);
+  const safeContextLength = Math.max(1, Math.floor(safePositive(contextLength, 4096)));
+
+  const totalRawVramGb = safeVramGb * effectiveGpuCount;
+  const usableRatio = hardware.unifiedMemory
+    ? Math.min(1, safePositive(hardware.usableRatio ?? 0.75, 0.75))
+    : 0.96;
   const usableVramGb = totalRawVramGb * usableRatio;
 
   // Multi-GPU scaling has slight tensor-parallel communication overhead
   const multiGpuEfficiency =
     effectiveGpuCount === 1 ? 1.0 : effectiveGpuCount === 2 ? 0.88 : 0.8;
-  const totalBandwidthGbS = hardware.bandwidthGbS * effectiveGpuCount * multiGpuEfficiency;
+  const totalBandwidthGbS = safeBandwidthGbS * effectiveGpuCount * multiGpuEfficiency;
 
-  // Usable system RAM for CPU/RAM layer offloading (discrete GPUs only)
-  const usableOffloadRamGb = hardware.unifiedMemory ? 0 : systemRamGb * 0.72;
+  // Usable system RAM for CPU/RAM layer offloading (discrete GPUs & CPU-only laptops)
+  const usableOffloadRamGb = hardware.unifiedMemory ? 0 : safeSystemRamGb * 0.72;
 
-  const kvCacheGb = calculateKvCacheGb(model, contextLength, kvDtype);
-  const totalLayers = Math.max(1, model.numHiddenLayers);
+  const kvCacheGb = calculateKvCacheGb(model, safeContextLength, kvDtype);
+  const totalLayers = Math.max(1, Math.floor(safePositive(model.numHiddenLayers, 1)));
+  const safeTotalParamsB = safePositive(model.totalParamsB, 0.1);
+  const safeActiveParamsB = Math.min(
+    safeTotalParamsB,
+    safePositive(model.activeParamsB, safeTotalParamsB)
+  );
   const bwEfficiency = hardware.unifiedMemory ? 0.74 : 0.7;
   const effectiveGpuBw = totalBandwidthGbS * bwEfficiency;
   const effectiveRamBw = SYSTEM_RAM_BANDWIDTH_GB_S * SYSTEM_RAM_EFFICIENCY;
 
   return QUANT_SPECS.map((quant) => {
-    const weightsBytes = (model.totalParamsB * 1e9 * quant.bitsPerWeight) / 8;
+    const weightsBytes = (safeTotalParamsB * 1e9 * quant.bitsPerWeight) / 8;
     const weightsGb = weightsBytes / BYTES_PER_GIB;
-    const overheadGb = calculateOverheadGb(weightsGb, contextLength);
+    const overheadGb = calculateOverheadGb(weightsGb, safeContextLength);
     const totalVramGb = weightsGb + kvCacheGb + overheadGb;
     const vramUsagePercent =
-      usableVramGb > 0 ? (totalVramGb / usableVramGb) * 100 : 999;
+      usableVramGb > 0 ? (totalVramGb / usableVramGb) * 100 : 100;
 
     // Active bytes read per generated token (MoE-aware!)
-    const activeWeightBytes = (model.activeParamsB * 1e9 * quant.bitsPerWeight) / 8;
+    const activeWeightBytes = (safeActiveParamsB * 1e9 * quant.bitsPerWeight) / 8;
     const activeWeightGb = activeWeightBytes / BYTES_PER_GIB;
     // Assume ~35% average context occupancy during interactive generation for KV read
     const activeReadGb = activeWeightGb + kvCacheGb * 0.35;
@@ -368,9 +400,14 @@ export function buildRunCommands(
     : `hf.co/${repoId}:${quantId}`;
 
   const gpuLayersFlag =
-    selectedQuant.verdict === 'OFFLOAD' ? selectedQuant.gpuLayers : 999;
+    selectedQuant.verdict === 'OFFLOAD'
+      ? selectedQuant.gpuLayers
+      : selectedQuant.usableVramGb <= 0
+      ? 0
+      : 999;
 
-  const tpFlag = gpuCount > 1 ? ` --tensor-parallel-size ${gpuCount}` : '';
+  const safeGpuCount = Math.max(1, Math.floor(safePositive(gpuCount, 1)));
+  const tpFlag = safeGpuCount > 1 ? ` --tensor-parallel-size ${safeGpuCount}` : '';
   const vllmQuantFlag =
     quantId === 'FP16'
       ? ' --dtype float16'
@@ -378,13 +415,16 @@ export function buildRunCommands(
       ? ' --quantization fp8'
       : ' --quantization bitsandbytes --load-format bitsandbytes';
 
+  const safeMaxPos = Math.max(512, safePositive(model.maxPositionEmbeddings, 32768));
+  const safeCtx = Math.max(512, safePositive(contextLength, 4096));
+
   const ollama = model.ollamaTag
     ? `# Run with Ollama (auto-manages quantization & GPU layers)\nollama run ${ollamaModel}`
     : `# Pull GGUF directly from Hugging Face via Ollama\nollama run hf.co/${repoId}:${quantId}`;
 
-  const llamaCpp = `# Run with llama.cpp server (${selectedQuant.gpuLayers}/${selectedQuant.totalLayers} GPU layers, OpenAI-compatible API on :8080)\nllama-server -hf ${repoId}:${quantId} \\\n  --ctx-size ${contextLength} \\\n  --n-gpu-layers ${gpuLayersFlag} \\\n  --flash-attn --port 8080`;
+  const llamaCpp = `# Run with llama.cpp server (${selectedQuant.gpuLayers}/${selectedQuant.totalLayers} GPU layers, OpenAI-compatible API on :8080)\nllama-server -hf ${repoId}:${quantId} \\\n  --ctx-size ${safeCtx} \\\n  --n-gpu-layers ${gpuLayersFlag} \\\n  --flash-attn --port 8080`;
 
-  const vllm = `# Serve high-throughput API with vLLM\nvllm serve ${repoId}${tpFlag}${vllmQuantFlag} \\\n  --max-model-len ${Math.min(contextLength, model.maxPositionEmbeddings)} \\\n  --gpu-memory-utilization 0.90`;
+  const vllm = `# Serve high-throughput API with vLLM\nvllm serve ${repoId}${tpFlag}${vllmQuantFlag} \\\n  --max-model-len ${Math.min(safeCtx, safeMaxPos)} \\\n  --gpu-memory-utilization 0.90`;
 
   const load4Bit = quantId === 'Q4_K_M' || quantId === 'Q3_K_M';
   const load8Bit = quantId === 'Q8_0' || quantId === 'Q6_K';
@@ -422,14 +462,17 @@ export function calculateClusterFit(config: ClusterConfig): ClusterCalculation {
   const { mode, hardware, nodeCount, interconnect, model, quantId, contextLength, kvDtype } =
     config;
 
+  const safeNodeCount = Math.max(1, Math.floor(safePositive(nodeCount, 1)));
   const quant = QUANT_SPECS.find((q) => q.id === quantId) ?? QUANT_SPECS[3];
   const isAppleCluster = mode === 'apple-cluster' || hardware.unifiedMemory;
 
-  const usableRatio = isAppleCluster ? (hardware.usableRatio ?? 0.75) : 0.96;
-  const perGpuVramGb = hardware.vramGb;
+  const usableRatio = isAppleCluster
+    ? Math.min(1, safePositive(hardware.usableRatio ?? 0.75, 0.75))
+    : 0.96;
+  const perGpuVramGb = safeNonNegative(hardware.vramGb, 0);
   const perGpuUsableVramGb = perGpuVramGb * usableRatio;
-  const pooledRawVramGb = perGpuVramGb * nodeCount;
-  const pooledUsableVramGb = perGpuUsableVramGb * nodeCount;
+  const pooledRawVramGb = perGpuVramGb * safeNodeCount;
+  const pooledUsableVramGb = perGpuUsableVramGb * safeNodeCount;
 
   // Tensor-parallel scaling efficiency accounting for interconnect overhead per GPU
   // NVLink ~0.92 per-GPU scaling vs PCIe ~0.78 vs Thunderbolt 5 / RDMA ~0.82
@@ -440,31 +483,39 @@ export function calculateClusterFit(config: ClusterConfig): ClusterCalculation {
   };
 
   let scalingEfficiency = 1.0;
-  if (nodeCount > 1) {
-    const baseEff = perHopFactor[interconnect];
+  if (safeNodeCount > 1) {
+    const baseEff = perHopFactor[interconnect] ?? 0.78;
     // Slight logarithmic communication penalty at 4x and 8x nodes
-    const topoPenalty = nodeCount === 2 ? 1.0 : nodeCount === 4 ? 0.96 : 0.91;
+    const topoPenalty = safeNodeCount === 2 ? 1.0 : safeNodeCount <= 4 ? 0.96 : 0.91;
     scalingEfficiency = Number((baseEff * topoPenalty).toFixed(3));
   }
 
-  const aggregateBandwidthGbS = hardware.bandwidthGbS * nodeCount * scalingEfficiency;
+  const safeBandwidthGbS = safeNonNegative(hardware.bandwidthGbS, 0);
+  const aggregateBandwidthGbS = safeBandwidthGbS * safeNodeCount * scalingEfficiency;
   const bwEfficiency = isAppleCluster ? 0.74 : 0.7;
   const effectiveBandwidthGbS = aggregateBandwidthGbS * bwEfficiency;
 
-  const weightsBytes = (model.totalParamsB * 1e9 * quant.bitsPerWeight) / 8;
+  const safeTotalParamsB = safePositive(model.totalParamsB, 0.1);
+  const safeActiveParamsB = Math.min(
+    safeTotalParamsB,
+    safePositive(model.activeParamsB, safeTotalParamsB)
+  );
+  const safeContextLength = Math.max(1, Math.floor(safePositive(contextLength, 4096)));
+
+  const weightsBytes = (safeTotalParamsB * 1e9 * quant.bitsPerWeight) / 8;
   const weightsGb = weightsBytes / BYTES_PER_GIB;
-  const kvCacheGb = calculateKvCacheGb(model, contextLength, kvDtype);
+  const kvCacheGb = calculateKvCacheGb(model, safeContextLength, kvDtype);
   // Multi-GPU adds small NCCL / all-reduce communication buffer overhead per GPU
-  const commOverheadGb = nodeCount > 1 ? 0.25 * nodeCount : 0;
-  const overheadGb = calculateOverheadGb(weightsGb, contextLength) + commOverheadGb;
+  const commOverheadGb = safeNodeCount > 1 ? 0.25 * safeNodeCount : 0;
+  const overheadGb = calculateOverheadGb(weightsGb, safeContextLength) + commOverheadGb;
   const totalMemoryGb = weightsGb + kvCacheGb + overheadGb;
 
-  const perGpuLoadGb = totalMemoryGb / nodeCount;
+  const perGpuLoadGb = totalMemoryGb / safeNodeCount;
   const perGpuUsagePercent =
-    perGpuUsableVramGb > 0 ? (perGpuLoadGb / perGpuUsableVramGb) * 100 : 999;
+    perGpuUsableVramGb > 0 ? (perGpuLoadGb / perGpuUsableVramGb) * 100 : 100;
 
   // Active bytes read per generated token (MoE-aware)
-  const activeWeightBytes = (model.activeParamsB * 1e9 * quant.bitsPerWeight) / 8;
+  const activeWeightBytes = (safeActiveParamsB * 1e9 * quant.bitsPerWeight) / 8;
   const activeWeightGb = activeWeightBytes / BYTES_PER_GIB;
   const activeReadGb = activeWeightGb + kvCacheGb * 0.35;
 
@@ -477,7 +528,7 @@ export function calculateClusterFit(config: ClusterConfig): ClusterCalculation {
   if (pooledUsableVramGb > 0 && totalMemoryGb <= pooledUsableVramGb * 0.9) {
     verdict = 'FIT';
     statusColor = 'green';
-    statusLabel = `Fits ${nodeCount}× Cluster`;
+    statusLabel = `Fits ${safeNodeCount}× Cluster`;
     estTokensPerSec = effectiveBandwidthGbS / Math.max(0.05, activeReadGb);
     statusDetail = `${perGpuLoadGb.toFixed(1)} GB / ${perGpuUsableVramGb.toFixed(
       1
@@ -498,7 +549,7 @@ export function calculateClusterFit(config: ClusterConfig): ClusterCalculation {
     verdict = 'NO_FIT';
     statusColor = 'red';
     statusLabel = 'Exceeds Pooled VRAM';
-    const deficit = totalMemoryGb - pooledUsableVramGb;
+    const deficit = Math.max(0, totalMemoryGb - pooledUsableVramGb);
     statusDetail = `Needs ${deficit.toFixed(1)} GB more pooled VRAM — add more ${
       isAppleCluster ? 'Mac Studio nodes' : 'GPUs'
     } or drop quantization`;
@@ -509,10 +560,11 @@ export function calculateClusterFit(config: ClusterConfig): ClusterCalculation {
     estTokensPerSec = 480;
   }
 
-  const totalTdpWatts = (hardware.tdpWatts ?? (isAppleCluster ? 140 : 300)) * nodeCount;
+  const totalTdpWatts = (hardware.tdpWatts ?? (isAppleCluster ? 140 : 300)) * safeNodeCount;
 
   // Generate exact multi-GPU commands
-  const splitRatio = Array.from({ length: nodeCount }, () => '1').join(',');
+  const splitRatio = Array.from({ length: safeNodeCount }, () => '1').join(',');
+  const safeMaxPos = Math.max(512, safePositive(model.maxPositionEmbeddings, 32768));
   const vllmQuantFlag =
     quantId === 'FP16'
       ? ' --dtype bfloat16'
@@ -520,24 +572,30 @@ export function calculateClusterFit(config: ClusterConfig): ClusterCalculation {
       ? ' --quantization fp8'
       : ' --quantization bitsandbytes --load-format bitsandbytes';
   const ncclHint =
-    !isAppleCluster && nodeCount > 1 && interconnect === 'pcie'
+    !isAppleCluster && safeNodeCount > 1 && interconnect === 'pcie'
       ? 'NCCL_P2P_DISABLE=0 NCCL_IB_DISABLE=1 '
       : '';
 
   const vllm = isAppleCluster
-    ? `# vLLM is CUDA/ROCm-focused; on Apple Silicon clusters use MLX Distributed or llama.cpp RPC below.\n# Equivalent Linux CUDA command for ${nodeCount}x TP:\nvllm serve ${model.repoId} \\\n  --tensor-parallel-size ${nodeCount}${vllmQuantFlag} \\\n  --max-model-len ${Math.min(contextLength, model.maxPositionEmbeddings)} \\\n  --gpu-memory-utilization 0.90`
-    : `# Multi-GPU Tensor Parallelism with vLLM (${nodeCount}× ${hardware.name}, ${interconnect.toUpperCase()})\n${ncclHint}vllm serve ${model.repoId} \\\n  --tensor-parallel-size ${nodeCount}${vllmQuantFlag} \\\n  --max-model-len ${Math.min(contextLength, model.maxPositionEmbeddings)} \\\n  --gpu-memory-utilization 0.90`;
+    ? `# vLLM is CUDA/ROCm-focused; on Apple Silicon clusters use MLX Distributed or llama.cpp RPC below.\n# Equivalent Linux CUDA command for ${safeNodeCount}x TP:\nvllm serve ${model.repoId} \\\n  --tensor-parallel-size ${safeNodeCount}${vllmQuantFlag} \\\n  --max-model-len ${Math.min(safeContextLength, safeMaxPos)} \\\n  --gpu-memory-utilization 0.90`
+    : `# Multi-GPU Tensor Parallelism with vLLM (${safeNodeCount}× ${hardware.name}, ${interconnect.toUpperCase()})\n${ncclHint}vllm serve ${model.repoId} \\\n  --tensor-parallel-size ${safeNodeCount}${vllmQuantFlag} \\\n  --max-model-len ${Math.min(safeContextLength, safeMaxPos)} \\\n  --gpu-memory-utilization 0.90`;
 
   const llamaServer = isAppleCluster
-    ? `# Distributed llama.cpp across ${nodeCount}× ${hardware.name} via RPC (Thunderbolt 5 / LAN)\n# On worker nodes 2..${nodeCount}: rpc-server --host 0.0.0.0 --port 50052\nllama-server -hf ${model.repoId}:${quantId} \\\n  --ctx-size ${contextLength} \\\n  --n-gpu-layers 999 \\\n  --tensor-split ${splitRatio} \\\n  --rpc ${Array.from({ length: Math.max(1, nodeCount - 1) }, (_, i) => `10.0.0.${i + 2}:50052`).join(',')} \\\n  --flash-attn --port 8080`
-    : `# Multi-GPU llama-server with balanced tensor split (${nodeCount}× ${hardware.name})\nllama-server -hf ${model.repoId}:${quantId} \\\n  --ctx-size ${contextLength} \\\n  --n-gpu-layers 999 \\\n  --split-mode ${interconnect === 'nvlink' ? 'row' : 'layer'} \\\n  --tensor-split ${splitRatio} \\\n  --flash-attn --port 8080`;
+    ? safeNodeCount === 1
+      ? `# Single-node llama.cpp server on ${hardware.name}\nllama-server -hf ${model.repoId}:${quantId} \\\n  --ctx-size ${safeContextLength} \\\n  --n-gpu-layers 999 \\\n  --flash-attn --port 8080`
+      : `# Distributed llama.cpp across ${safeNodeCount}× ${hardware.name} via RPC (Thunderbolt 5 / LAN)\n# On worker nodes 2..${safeNodeCount}: rpc-server --host 0.0.0.0 --port 50052\nllama-server -hf ${model.repoId}:${quantId} \\\n  --ctx-size ${safeContextLength} \\\n  --n-gpu-layers 999 \\\n  --tensor-split ${splitRatio} \\\n  --rpc ${Array.from({ length: safeNodeCount - 1 }, (_, i) => `10.0.0.${i + 2}:50052`).join(',')} \\\n  --flash-attn --port 8080`
+    : safeNodeCount === 1
+    ? `# Single-GPU llama-server (${hardware.name})\nllama-server -hf ${model.repoId}:${quantId} \\\n  --ctx-size ${safeContextLength} \\\n  --n-gpu-layers 999 \\\n  --flash-attn --port 8080`
+    : `# Multi-GPU llama-server with balanced tensor split (${safeNodeCount}× ${hardware.name})\nllama-server -hf ${model.repoId}:${quantId} \\\n  --ctx-size ${safeContextLength} \\\n  --n-gpu-layers 999 \\\n  --split-mode ${interconnect === 'nvlink' ? 'row' : 'layer'} \\\n  --tensor-split ${splitRatio} \\\n  --flash-attn --port 8080`;
 
   const distributed = isAppleCluster
-    ? `# Apple Silicon Cluster with MLX Distributed (JACCL / MPI over Thunderbolt 5)\nmlx.launch --hostfile hosts.json --backend ring \\\n  python -m mlx_lm.server --model ${model.repoId} --port 8080`
-    : `# Alternative: SGLang Multi-GPU Server (${nodeCount}× TP)\npython3 -m sglang.launch_server \\\n  --model-path ${model.repoId} \\\n  --tp ${nodeCount} \\\n  --context-length ${Math.min(contextLength, model.maxPositionEmbeddings)} \\\n  --port 30000`;
+    ? safeNodeCount === 1
+      ? `# Single-node MLX Server on ${hardware.name}\npython -m mlx_lm.server --model ${model.repoId} --port 8080`
+      : `# Apple Silicon Cluster with MLX Distributed (JACCL / MPI over Thunderbolt 5)\nmlx.launch --hostfile hosts.json --backend ring \\\n  python -m mlx_lm.server --model ${model.repoId} --port 8080`
+    : `# Alternative: SGLang Multi-GPU Server (${safeNodeCount}× TP)\npython3 -m sglang.launch_server \\\n  --model-path ${model.repoId} \\\n  --tp ${safeNodeCount} \\\n  --context-length ${Math.min(safeContextLength, safeMaxPos)} \\\n  --port 30000`;
 
   return {
-    nodeCount,
+    nodeCount: safeNodeCount,
     pooledRawVramGb,
     pooledUsableVramGb,
     perGpuVramGb,

@@ -2,6 +2,8 @@
 
 <div align="center">
 
+<img src="assets/logo.jpg" width="84" alt="ModelFit Logo" />
+
 # ModelFit — "Will It Run on My PC?"
 
 **Hugging Face Hardware Compatibility, Reverse Search Recommender, Fine-Tuning (LoRA/QLoRA) VRAM Calculator, Multi-GPU Cluster Planner, Local Benchmarks & Chrome Extension (`v0.3.0`)**
@@ -14,6 +16,34 @@
 [![GPUs Supported](https://img.shields.io/badge/Hardware-63%20GPUs%20%26%20Apple%20Silicon-ffd21e.svg)](#features)
 
 </div>
+
+---
+
+<details>
+<summary><strong>🐣 New to GitHub &amp; Local AI? Simple Beginner Guide (Click to expand)</strong></summary>
+
+<br />
+
+**What does ModelFit do?**
+Normally, AI chatbots like ChatGPT run on giant cloud servers. **Local AI** lets you run private, free AI models directly on *your own* Windows PC, Mac, or Linux computer — even offline! ModelFit tells you **before** you download a huge file whether your computer can run it smoothly.
+
+**How to find your graphics card (GPU) in 5 seconds:**
+- **Windows:** Press `Ctrl + Shift + Esc` → click **Performance** → click **GPU**. Your GPU name is in the top-right corner, and **Dedicated GPU memory** is your VRAM.
+- **Mac:** Click the **Apple menu ()** in the top-left → **About This Mac**. Look at **Chip** (e.g., Apple M3) and **Memory** (e.g., 16 GB).
+- **No dedicated GPU?** No problem! In ModelFit, click **Custom** and slide VRAM to **0 GB** — it will show which smaller AI models still run on your regular CPU + RAM.
+
+**Plain-English Glossary (Zero Jargon):**
+- **VRAM vs. RAM:** VRAM is your graphics card's ultra-fast desk. System RAM is the bigger filing cabinet across the room. When an AI fits in VRAM, it runs **5–15× faster**.
+- **What is `Q4_K_M` vs. `FP16`?** `FP16` is the huge uncompressed original AI. `Q4_K_M` is a smart compressed version (~70% smaller) that runs **3× faster** with almost identical quality — the sweet spot for almost every home PC.
+- **What is `tok/s` (tokens per second)?** 1 token is about ¾ of a word. **15+ tok/s** is faster than human reading speed, **40+ tok/s** feels instant, and under **5 tok/s** feels slow.
+- **What do the colors mean?** 🟢 **Green** = Runs fast on your GPU · 🟡 **Yellow** = Tight fit or split between GPU and RAM · 🔴 **Red** = Too big for your PC (try a smaller model or click **Best for My PC**).
+
+**Easiest way to run an AI model once ModelFit says Green:**
+1. Download the free **[Ollama](https://ollama.com)** app and install it like any normal program.
+2. In ModelFit, click **Copy** next to the `ollama run ...` command.
+3. Open your terminal (Windows: search **PowerShell** · Mac: search **Terminal**), paste the command, and press **Enter**!
+
+</details>
 
 ---
 
