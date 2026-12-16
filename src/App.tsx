@@ -1,0 +1,250 @@
+import { useMemo, useState } from 'react';
+import { Terminal, X, Sparkles, Cpu, Layers } from 'lucide-react';
+import { HARDWARE_DATABASE } from './data/hardware';
+import { PRESET_MODELS } from './data/models';
+import { calculateFitMatrix, getRecommendedQuant } from './lib/calculator';
+import { ContextLength, HardwareProfile, KvCacheDtype, ModelSpec, QuantId } from './types';
+import { Header } from './components/Header';
+import { ModelSelector } from './components/ModelSelector';
+import { HardwareSelector } from './components/HardwareSelector';
+import { FitMatrix } from './components/FitMatrix';
+import { RunCommands } from './components/RunCommands';
+
+export function App() {
+  const [selectedModel, setSelectedModel] = useState<ModelSpec>(PRESET_MODELS[0]);
+  const [selectedHardware, setSelectedHardware] = useState<HardwareProfile>(
+    HARDWARE_DATABASE.find((h) => h.id === 'rtx-4090') ?? HARDWARE_DATABASE[0]
+  );
+  const [gpuCount, setGpuCount] = useState<number>(1);
+  const [systemRamGb, setSystemRamGb] = useState<number>(32);
+
+  const [isCustomMode, setIsCustomMode] = useState<boolean>(false);
+  const [customVramGb, setCustomVramGb] = useState<number>(16);
+  const [customBandwidthGbS, setCustomBandwidthGbS] = useState<number>(640);
+
+  const [contextLength, setContextLength] = useState<ContextLength>(16384);
+  const [kvDtype, setKvDtype] = useState<KvCacheDtype>('FP16');
+  const [userQuantId, setUserQuantId] = useState<QuantId | null>(null);
+  const [cliModalOpen, setCliModalOpen] = useState<boolean>(false);
+
+  const effectiveHardware: HardwareProfile = useMemo(() => {
+    if (!isCustomMode) return selectedHardware;
+    return {
+      id: 'custom-gpu',
+      name: `Custom GPU (${customVramGb}GB)`,
+      vendor: 'Custom',
+      category: 'Custom',
+      vramGb: customVramGb,
+      bandwidthGbS: customBandwidthGbS,
+      unifiedMemory: false,
+      arch: 'Custom',
+    };
+  }, [isCustomMode, selectedHardware, customVramGb, customBandwidthGbS]);
+
+  const results = useMemo(
+    () =>
+      calculateFitMatrix({
+        model: selectedModel,
+        hardware: effectiveHardware,
+        gpuCount: isCustomMode ? 1 : gpuCount,
+        systemRamGb,
+        contextLength,
+        kvDtype,
+      }),
+    [selectedModel, effectiveHardware, isCustomMode, gpuCount, systemRamGb, contextLength, kvDtype]
+  );
+
+  const recommended = useMemo(() => getRecommendedQuant(results), [results]);
+  const activeQuantId: QuantId = userQuantId ?? recommended.quant.id;
+  const activeQuantCalc =
+    results.find((r) => r.quant.id === activeQuantId) ?? recommended;
+
+  return (
+    <div className="cosmic-mesh relative min-h-screen overflow-hidden">
+      {/* Ambient Floating Orbs */}
+      <div className="pointer-events-none fixed inset-0 overflow-hidden">
+        <div className="animate-float-slow absolute -left-24 top-20 h-96 w-96 rounded-full bg-violet-600/20 blur-[120px]" />
+        <div className="animate-float-delayed absolute -right-24 top-40 h-96 w-96 rounded-full bg-amber-500/15 blur-[130px]" />
+        <div className="animate-pulse-soft absolute bottom-0 left-1/3 h-80 w-80 rounded-full bg-fuchsia-600/15 blur-[120px]" />
+      </div>
+
+      <Header
+        onOpenCliModal={() => setCliModalOpen(true)}
+        gpuCountInDb={HARDWARE_DATABASE.length}
+        presetModelCount={PRESET_MODELS.length}
+      />
+
+      <main className="relative z-10 mx-auto max-w-7xl space-y-6 px-4 py-7 sm:px-6 lg:px-8">
+        {/* Hero Verdict Banner */}
+        <div className="glass-card overflow-hidden rounded-3xl p-5 sm:p-6">
+          <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
+            <div className="space-y-1.5">
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.06] px-3 py-1 text-[11px] font-medium text-violet-200">
+                <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+                <span>Instant Compatibility Verdict</span>
+              </div>
+              <h2 className="text-xl font-bold tracking-tight text-white sm:text-2xl">
+                {selectedModel.name}{' '}
+                <span className="font-normal text-slate-400">on</span>{' '}
+                <span className="bg-gradient-to-r from-violet-300 to-amber-200 bg-clip-text text-transparent">
+                  {!isCustomMode && gpuCount > 1 && !effectiveHardware.unifiedMemory
+                    ? `${gpuCount}× ${effectiveHardware.name}`
+                    : effectiveHardware.name}
+                </span>
+              </h2>
+              <p className="text-xs text-slate-300 sm:text-sm">
+                Best fit:{' '}
+                <strong className="font-mono text-white">{recommended.quant.id}</strong> —{' '}
+                {recommended.statusDetail}
+                {recommended.estTokensPerSec > 0 && (
+                  <>
+                    {' '}
+                    at{' '}
+                    <strong className="font-mono text-amber-300">
+                      ~{recommended.estTokensPerSec.toFixed(1)} tok/s
+                    </strong>
+                  </>
+                )}
+              </p>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
+              <div className="glass-subcard rounded-2xl px-3.5 py-2.5 text-center">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400">Best Quant</div>
+                <div className="mt-0.5 font-mono text-base font-bold text-white">
+                  {recommended.quant.id}
+                </div>
+              </div>
+              <div className="glass-subcard rounded-2xl px-3.5 py-2.5 text-center">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400">VRAM Needed</div>
+                <div className="mt-0.5 font-mono text-base font-bold text-violet-200">
+                  {recommended.totalVramGb.toFixed(1)} GB
+                </div>
+              </div>
+              <div className="glass-subcard rounded-2xl px-3.5 py-2.5 text-center">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400">Est. Speed</div>
+                <div className="mt-0.5 font-mono text-base font-bold text-amber-200">
+                  {recommended.estTokensPerSec > 0
+                    ? `${recommended.estTokensPerSec.toFixed(0)} t/s`
+                    : 'OOM'}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Two-Column Input Grid */}
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          <ModelSelector
+            selectedModel={selectedModel}
+            onSelectModel={(m) => {
+              setSelectedModel(m);
+              setUserQuantId(null);
+            }}
+          />
+          <HardwareSelector
+            selectedHardware={selectedHardware}
+            onSelectHardware={(hw) => {
+              setSelectedHardware(hw);
+              setUserQuantId(null);
+            }}
+            gpuCount={gpuCount}
+            onChangeGpuCount={setGpuCount}
+            systemRamGb={systemRamGb}
+            onChangeSystemRamGb={setSystemRamGb}
+            isCustomMode={isCustomMode}
+            onToggleCustomMode={setIsCustomMode}
+            customVramGb={customVramGb}
+            onChangeCustomVramGb={setCustomVramGb}
+            customBandwidthGbS={customBandwidthGbS}
+            onChangeCustomBandwidthGbS={setCustomBandwidthGbS}
+          />
+        </div>
+
+        {/* Full-Width Fit Matrix */}
+        <FitMatrix
+          model={selectedModel}
+          results={results}
+          selectedQuantId={activeQuantId}
+          onSelectQuantId={setUserQuantId}
+          contextLength={contextLength}
+          onChangeContextLength={setContextLength}
+          kvDtype={kvDtype}
+          onChangeKvDtype={setKvDtype}
+        />
+
+        {/* Full-Width 1-Click Run Commands */}
+        <RunCommands
+          model={selectedModel}
+          selectedQuant={activeQuantCalc}
+          contextLength={contextLength}
+          gpuCount={isCustomMode || effectiveHardware.unifiedMemory ? 1 : gpuCount}
+        />
+
+        <footer className="flex flex-wrap items-center justify-between gap-2 pb-6 pt-2 text-xs text-slate-500">
+          <span className="flex items-center gap-1.5">
+            <Cpu className="h-3.5 w-3.5 text-violet-400" />
+            ModelFit • Open-Source MIT • GQA &amp; MoE-aware VRAM + Speed Engine
+          </span>
+          <span className="flex items-center gap-1.5">
+            <Layers className="h-3.5 w-3.5 text-amber-400" />
+            Live config.json fetched directly from huggingface.co
+          </span>
+        </footer>
+      </main>
+
+      {/* CLI Companion Modal */}
+      {cliModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-md"
+          onClick={() => setCliModalOpen(false)}
+        >
+          <div
+            className="glass-card w-full max-w-xl rounded-3xl p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-4 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-amber-400/30 bg-amber-500/20">
+                  <Terminal className="h-4 w-4 text-amber-200" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-white">ModelFit CLI Companion</h3>
+                  <p className="text-xs text-slate-400">
+                    Auto-detects your local GPU, VRAM &amp; RAM right in the terminal
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCliModalOpen(false)}
+                className="rounded-xl p-1.5 text-slate-400 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs text-slate-300">
+              <p>
+                Run the zero-dependency Python CLI from <code className="text-violet-300">cli/modelfit_cli.py</code> on Windows, macOS (Apple Silicon), or Linux:
+              </p>
+              <pre className="overflow-x-auto rounded-2xl border border-white/15 bg-black/60 p-4 font-mono text-[11px] leading-relaxed text-amber-100">
+{`# Auto-detect local GPU/VRAM/RAM and test any Hugging Face model
+python cli/modelfit_cli.py Qwen/Qwen2.5-7B-Instruct
+
+# Check a 32B reasoning model at 32K context
+python cli/modelfit_cli.py deepseek-ai/DeepSeek-R1-Distill-Qwen-32B --context 32768
+
+# Or install globally as the 'modelfit' command
+pip install -e ./cli
+modelfit meta-llama/Llama-3.1-8B-Instruct`}
+              </pre>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;

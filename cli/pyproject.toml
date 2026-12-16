@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "modelfit-cli"
+version = "0.1.0"
+description = "Will It Run on My PC? Auto-detect local GPU/VRAM/RAM and check Hugging Face LLM compatibility."
+readme = "../README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "ModelFit Contributors" }]
+keywords = ["llm", "huggingface", "vram", "gpu", "ollama", "llama-cpp", "vllm", "local-ai"]
+dependencies = []
+
+[project.scripts]
+modelfit = "modelfit_cli:main"
+
+[tool.setuptools]
+py-modules = ["modelfit_cli"]
