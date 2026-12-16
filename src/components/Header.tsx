@@ -47,7 +47,7 @@ export const Header: React.FC<HeaderProps> = ({
           <div className="relative flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-2xl border border-white/20 bg-gradient-to-br from-violet-500/35 via-fuchsia-500/20 to-amber-500/30 shadow-lg shadow-violet-900/30">
             {!logoError ? (
               <img
-                src="/logo.jpg"
+                src="./logo.jpg"
                 alt="ModelFit Logo"
                 onError={() => setLogoError(true)}
                 className="h-full w-full object-cover"

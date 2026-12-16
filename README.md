@@ -8,7 +8,8 @@
 
 **Hugging Face Hardware Compatibility, Reverse Search Recommender, Fine-Tuning (LoRA/QLoRA) VRAM Calculator, Multi-GPU Cluster Planner, Local Benchmarks & Chrome Extension (`v0.3.0`)**
 
-[![Version: 0.3.0](https://img.shields.io/badge/Release-v0.3.0%20(Phase%203)-a855f7.svg)](#roadmap)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Open%20ModelFit-22c55e?style=for-the-badge&logo=googlechrome&logoColor=white)](https://royal5493.github.io/modelfit/)
+[![Version: 0.3.1](https://img.shields.io/badge/Release-v0.3.1%20(Phase%203)-a855f7.svg)](#roadmap)
 [![License: MIT](https://img.shields.io/badge/License-MIT-violet.svg)](LICENSE)
 [![React + Vite](https://img.shields.io/badge/Web-React%2018%20%2B%20Vite%20%2B%20Tailwind-38bdf8.svg)](#quick-start)
 [![Python CLI](https://img.shields.io/badge/CLI-Python%203.10%2B%20(Zero%20Deps)-f59e0b.svg)](#cli-companion)
