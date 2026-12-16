@@ -1,16 +1,41 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Terminal, X, Sparkles, Cpu, Layers } from 'lucide-react';
 import { HARDWARE_DATABASE } from './data/hardware';
 import { PRESET_MODELS } from './data/models';
 import { calculateFitMatrix, getRecommendedQuant } from './lib/calculator';
-import { ContextLength, HardwareProfile, KvCacheDtype, ModelSpec, QuantId } from './types';
+import { fetchHuggingFaceModel } from './lib/huggingface';
+import {
+  AppMode,
+  ContextLength,
+  HardwareProfile,
+  KvCacheDtype,
+  ModelSpec,
+  QuantId,
+} from './types';
 import { Header } from './components/Header';
 import { ModelSelector } from './components/ModelSelector';
 import { HardwareSelector } from './components/HardwareSelector';
 import { FitMatrix } from './components/FitMatrix';
 import { RunCommands } from './components/RunCommands';
+import { ReverseSearch } from './components/ReverseSearch';
+
+function guessBandwidthFromVram(vramGb: number): number {
+  if (vramGb >= 48) return 960;
+  if (vramGb >= 24) return 900;
+  if (vramGb >= 16) return 600;
+  if (vramGb >= 12) return 450;
+  return 280;
+}
+
+function snapContextLength(raw: number): ContextLength {
+  if (raw <= 8192) return 4096;
+  if (raw <= 24576) return 16384;
+  if (raw <= 65536) return 32768;
+  return 131072;
+}
 
 export function App() {
+  const [mode, setMode] = useState<AppMode>('checker');
   const [selectedModel, setSelectedModel] = useState<ModelSpec>(PRESET_MODELS[0]);
   const [selectedHardware, setSelectedHardware] = useState<HardwareProfile>(
     HARDWARE_DATABASE.find((h) => h.id === 'rtx-4090') ?? HARDWARE_DATABASE[0]
@@ -26,6 +51,69 @@ export function App() {
   const [kvDtype, setKvDtype] = useState<KvCacheDtype>('FP16');
   const [userQuantId, setUserQuantId] = useState<QuantId | null>(null);
   const [cliModalOpen, setCliModalOpen] = useState<boolean>(false);
+
+  // Hydrate initial state from URL query params (?model=...&vram=...&ram=...&bw=...&context=...&mode=...)
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+
+    const modeParam = params.get('mode')?.toLowerCase();
+    if (modeParam === 'reverse' || modeParam === 'recommend') {
+      setMode('reverse');
+    }
+
+    const gpuParam = params.get('gpu')?.toLowerCase();
+    if (gpuParam) {
+      const matchedHw = HARDWARE_DATABASE.find(
+        (h) => h.id.toLowerCase() === gpuParam || h.name.toLowerCase().includes(gpuParam)
+      );
+      if (matchedHw) {
+        setSelectedHardware(matchedHw);
+        setIsCustomMode(false);
+      }
+    }
+
+    const vramParam = Number(params.get('vram'));
+    if (Number.isFinite(vramParam) && vramParam > 0) {
+      setIsCustomMode(true);
+      setCustomVramGb(Math.min(192, Math.max(4, Math.round(vramParam))));
+      const bwParam = Number(params.get('bw') ?? params.get('bandwidth'));
+      if (Number.isFinite(bwParam) && bwParam >= 50) {
+        setCustomBandwidthGbS(Math.min(3400, Math.max(100, Math.round(bwParam))));
+      } else {
+        setCustomBandwidthGbS(guessBandwidthFromVram(vramParam));
+      }
+    }
+
+    const ramParam = Number(params.get('ram'));
+    if (Number.isFinite(ramParam) && ramParam >= 4) {
+      setSystemRamGb(Math.min(256, Math.max(8, Math.round(ramParam / 8) * 8 || 8)));
+    }
+
+    const ctxParam = Number(params.get('context'));
+    if (Number.isFinite(ctxParam) && ctxParam > 0) {
+      setContextLength(snapContextLength(ctxParam));
+    }
+
+    const modelParam = params.get('model')?.trim();
+    if (modelParam) {
+      const lower = modelParam.toLowerCase();
+      const preset = PRESET_MODELS.find(
+        (m) =>
+          m.repoId.toLowerCase() === lower ||
+          m.id.toLowerCase() === lower ||
+          m.name.toLowerCase() === lower
+      );
+      if (preset) {
+        setSelectedModel(preset);
+      } else if (modelParam.includes('/')) {
+        fetchHuggingFaceModel(modelParam)
+          .then((liveModel) => setSelectedModel(liveModel))
+          .catch(() => {
+            // Silently fall back to default preset if repo is unreachable or gated
+          });
+      }
+    }
+  }, []);
 
   const effectiveHardware: HardwareProfile = useMemo(() => {
     if (!isCustomMode) return selectedHardware;
@@ -59,6 +147,13 @@ export function App() {
   const activeQuantCalc =
     results.find((r) => r.quant.id === activeQuantId) ?? recommended;
 
+  const handleInspectFromReverse = (model: ModelSpec, quantId: QuantId) => {
+    setSelectedModel(model);
+    setUserQuantId(quantId);
+    setMode('checker');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   return (
     <div className="cosmic-mesh relative min-h-screen overflow-hidden">
       {/* Ambient Floating Orbs */}
@@ -69,81 +164,18 @@ export function App() {
       </div>
 
       <Header
+        mode={mode}
+        onChangeMode={setMode}
         onOpenCliModal={() => setCliModalOpen(true)}
         gpuCountInDb={HARDWARE_DATABASE.length}
         presetModelCount={PRESET_MODELS.length}
       />
 
       <main className="relative z-10 mx-auto max-w-7xl space-y-6 px-4 py-7 sm:px-6 lg:px-8">
-        {/* Hero Verdict Banner */}
-        <div className="glass-card overflow-hidden rounded-3xl p-5 sm:p-6">
-          <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
-            <div className="space-y-1.5">
-              <div className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.06] px-3 py-1 text-[11px] font-medium text-violet-200">
-                <Sparkles className="h-3.5 w-3.5 text-amber-300" />
-                <span>Instant Compatibility Verdict</span>
-              </div>
-              <h2 className="text-xl font-bold tracking-tight text-white sm:text-2xl">
-                {selectedModel.name}{' '}
-                <span className="font-normal text-slate-400">on</span>{' '}
-                <span className="bg-gradient-to-r from-violet-300 to-amber-200 bg-clip-text text-transparent">
-                  {!isCustomMode && gpuCount > 1 && !effectiveHardware.unifiedMemory
-                    ? `${gpuCount}× ${effectiveHardware.name}`
-                    : effectiveHardware.name}
-                </span>
-              </h2>
-              <p className="text-xs text-slate-300 sm:text-sm">
-                Best fit:{' '}
-                <strong className="font-mono text-white">{recommended.quant.id}</strong> —{' '}
-                {recommended.statusDetail}
-                {recommended.estTokensPerSec > 0 && (
-                  <>
-                    {' '}
-                    at{' '}
-                    <strong className="font-mono text-amber-300">
-                      ~{recommended.estTokensPerSec.toFixed(1)} tok/s
-                    </strong>
-                  </>
-                )}
-              </p>
-            </div>
-
-            <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
-              <div className="glass-subcard rounded-2xl px-3.5 py-2.5 text-center">
-                <div className="text-[10px] uppercase tracking-wider text-slate-400">Best Quant</div>
-                <div className="mt-0.5 font-mono text-base font-bold text-white">
-                  {recommended.quant.id}
-                </div>
-              </div>
-              <div className="glass-subcard rounded-2xl px-3.5 py-2.5 text-center">
-                <div className="text-[10px] uppercase tracking-wider text-slate-400">VRAM Needed</div>
-                <div className="mt-0.5 font-mono text-base font-bold text-violet-200">
-                  {recommended.totalVramGb.toFixed(1)} GB
-                </div>
-              </div>
-              <div className="glass-subcard rounded-2xl px-3.5 py-2.5 text-center">
-                <div className="text-[10px] uppercase tracking-wider text-slate-400">Est. Speed</div>
-                <div className="mt-0.5 font-mono text-base font-bold text-amber-200">
-                  {recommended.estTokensPerSec > 0
-                    ? `${recommended.estTokensPerSec.toFixed(0)} t/s`
-                    : 'OOM'}
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Two-Column Input Grid */}
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-          <ModelSelector
-            selectedModel={selectedModel}
-            onSelectModel={(m) => {
-              setSelectedModel(m);
-              setUserQuantId(null);
-            }}
-          />
-          <HardwareSelector
+        {mode === 'reverse' ? (
+          <ReverseSearch
             selectedHardware={selectedHardware}
+            effectiveHardware={effectiveHardware}
             onSelectHardware={(hw) => {
               setSelectedHardware(hw);
               setUserQuantId(null);
@@ -158,33 +190,134 @@ export function App() {
             onChangeCustomVramGb={setCustomVramGb}
             customBandwidthGbS={customBandwidthGbS}
             onChangeCustomBandwidthGbS={setCustomBandwidthGbS}
+            contextLength={contextLength}
+            onChangeContextLength={setContextLength}
+            kvDtype={kvDtype}
+            onChangeKvDtype={setKvDtype}
+            onInspectModel={handleInspectFromReverse}
           />
-        </div>
+        ) : (
+          <>
+            {/* Hero Verdict Banner */}
+            <div className="glass-card overflow-hidden rounded-3xl p-5 sm:p-6">
+              <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
+                <div className="space-y-1.5">
+                  <div className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.06] px-3 py-1 text-[11px] font-medium text-violet-200">
+                    <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+                    <span>Instant Compatibility Verdict</span>
+                  </div>
+                  <h2 className="text-xl font-bold tracking-tight text-white sm:text-2xl">
+                    {selectedModel.name}{' '}
+                    <span className="font-normal text-slate-400">on</span>{' '}
+                    <span className="bg-gradient-to-r from-violet-300 to-amber-200 bg-clip-text text-transparent">
+                      {!isCustomMode && gpuCount > 1 && !effectiveHardware.unifiedMemory
+                        ? `${gpuCount}× ${effectiveHardware.name}`
+                        : effectiveHardware.name}
+                    </span>
+                  </h2>
+                  <p className="text-xs text-slate-300 sm:text-sm">
+                    Best fit:{' '}
+                    <strong className="font-mono text-white">{recommended.quant.id}</strong> —{' '}
+                    {recommended.statusDetail}
+                    {recommended.estTokensPerSec > 0 && recommended.verdict !== 'OFFLOAD' && (
+                      <>
+                        {' '}
+                        at{' '}
+                        <strong className="font-mono text-amber-300">
+                          ~{recommended.estTokensPerSec.toFixed(1)} tok/s
+                        </strong>
+                      </>
+                    )}
+                  </p>
+                </div>
 
-        {/* Full-Width Fit Matrix */}
-        <FitMatrix
-          model={selectedModel}
-          results={results}
-          selectedQuantId={activeQuantId}
-          onSelectQuantId={setUserQuantId}
-          contextLength={contextLength}
-          onChangeContextLength={setContextLength}
-          kvDtype={kvDtype}
-          onChangeKvDtype={setKvDtype}
-        />
+                <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
+                  <div className="glass-subcard rounded-2xl px-3.5 py-2.5 text-center">
+                    <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                      Best Quant
+                    </div>
+                    <div className="mt-0.5 font-mono text-base font-bold text-white">
+                      {recommended.quant.id}
+                    </div>
+                  </div>
+                  <div className="glass-subcard rounded-2xl px-3.5 py-2.5 text-center">
+                    <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                      GPU Layers
+                    </div>
+                    <div className="mt-0.5 font-mono text-base font-bold text-violet-200">
+                      {recommended.verdict === 'NO_FIT'
+                        ? 'OOM'
+                        : `${recommended.gpuLayers}/${recommended.totalLayers}`}
+                    </div>
+                  </div>
+                  <div className="glass-subcard rounded-2xl px-3.5 py-2.5 text-center">
+                    <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                      Est. Speed
+                    </div>
+                    <div className="mt-0.5 font-mono text-base font-bold text-amber-200">
+                      {recommended.estTokensPerSec > 0
+                        ? `${recommended.estTokensPerSec.toFixed(0)} t/s`
+                        : 'OOM'}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
 
-        {/* Full-Width 1-Click Run Commands */}
-        <RunCommands
-          model={selectedModel}
-          selectedQuant={activeQuantCalc}
-          contextLength={contextLength}
-          gpuCount={isCustomMode || effectiveHardware.unifiedMemory ? 1 : gpuCount}
-        />
+            {/* Two-Column Input Grid */}
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+              <ModelSelector
+                selectedModel={selectedModel}
+                onSelectModel={(m) => {
+                  setSelectedModel(m);
+                  setUserQuantId(null);
+                }}
+              />
+              <HardwareSelector
+                selectedHardware={selectedHardware}
+                onSelectHardware={(hw) => {
+                  setSelectedHardware(hw);
+                  setUserQuantId(null);
+                }}
+                gpuCount={gpuCount}
+                onChangeGpuCount={setGpuCount}
+                systemRamGb={systemRamGb}
+                onChangeSystemRamGb={setSystemRamGb}
+                isCustomMode={isCustomMode}
+                onToggleCustomMode={setIsCustomMode}
+                customVramGb={customVramGb}
+                onChangeCustomVramGb={setCustomVramGb}
+                customBandwidthGbS={customBandwidthGbS}
+                onChangeCustomBandwidthGbS={setCustomBandwidthGbS}
+              />
+            </div>
+
+            {/* Full-Width Fit Matrix */}
+            <FitMatrix
+              model={selectedModel}
+              results={results}
+              selectedQuantId={activeQuantId}
+              onSelectQuantId={setUserQuantId}
+              contextLength={contextLength}
+              onChangeContextLength={setContextLength}
+              kvDtype={kvDtype}
+              onChangeKvDtype={setKvDtype}
+            />
+
+            {/* Full-Width 1-Click Run Commands */}
+            <RunCommands
+              model={selectedModel}
+              selectedQuant={activeQuantCalc}
+              contextLength={contextLength}
+              gpuCount={isCustomMode || effectiveHardware.unifiedMemory ? 1 : gpuCount}
+            />
+          </>
+        )}
 
         <footer className="flex flex-wrap items-center justify-between gap-2 pb-6 pt-2 text-xs text-slate-500">
           <span className="flex items-center gap-1.5">
             <Cpu className="h-3.5 w-3.5 text-violet-400" />
-            ModelFit • Open-Source MIT • GQA &amp; MoE-aware VRAM + Speed Engine
+            ModelFit v0.2.0 • Open-Source MIT • GQA, MoE &amp; Hybrid Offload Engine
           </span>
           <span className="flex items-center gap-1.5">
             <Layers className="h-3.5 w-3.5 text-amber-400" />
@@ -209,7 +342,7 @@ export function App() {
                   <Terminal className="h-4 w-4 text-amber-200" />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-white">ModelFit CLI Companion</h3>
+                  <h3 className="text-base font-bold text-white">ModelFit CLI Companion v0.2</h3>
                   <p className="text-xs text-slate-400">
                     Auto-detects your local GPU, VRAM &amp; RAM right in the terminal
                   </p>
@@ -226,18 +359,23 @@ export function App() {
 
             <div className="space-y-3 text-xs text-slate-300">
               <p>
-                Run the zero-dependency Python CLI from <code className="text-violet-300">cli/modelfit_cli.py</code> on Windows, macOS (Apple Silicon), or Linux:
+                Run the zero-dependency Python CLI from{' '}
+                <code className="text-violet-300">cli/modelfit_cli.py</code> on Windows, macOS
+                (Apple Silicon), or Linux:
               </p>
               <pre className="overflow-x-auto rounded-2xl border border-white/15 bg-black/60 p-4 font-mono text-[11px] leading-relaxed text-amber-100">
-{`# Auto-detect local GPU/VRAM/RAM and test any Hugging Face model
+{`# Reverse Search: Recommend the best models for THIS PC
+python cli/modelfit_cli.py recommend --category coding --context 8192
+
+# Auto-detect local GPU/VRAM/RAM and test any Hugging Face model
 python cli/modelfit_cli.py Qwen/Qwen2.5-7B-Instruct
 
-# Check a 32B reasoning model at 32K context
-python cli/modelfit_cli.py deepseek-ai/DeepSeek-R1-Distill-Qwen-32B --context 32768
+# Open the ModelFit web UI pre-filled with your local hardware
+python cli/modelfit_cli.py deepseek-ai/DeepSeek-R1-Distill-Qwen-32B --open
 
 # Or install globally as the 'modelfit' command
 pip install -e ./cli
-modelfit meta-llama/Llama-3.1-8B-Instruct`}
+modelfit recommend`}
               </pre>
             </div>
           </div>

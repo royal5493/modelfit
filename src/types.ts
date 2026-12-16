@@ -7,6 +7,16 @@ export type HardwareCategory =
   | 'Apple Silicon'
   | 'Custom';
 
+export type ModelCategory =
+  | 'Coding'
+  | 'Reasoning'
+  | 'Chat'
+  | 'Vision'
+  | 'MoE'
+  | 'Lightweight';
+
+export type AppMode = 'checker' | 'reverse';
+
 export interface HardwareProfile {
   id: string;
   name: string;
@@ -41,6 +51,7 @@ export interface ModelSpec {
   kvLoraRank?: number;
   qkRopeHeadDim?: number;
   architecture?: string;
+  categories?: ModelCategory[];
   tags?: string[];
   ollamaTag?: string;
   isLiveFetched?: boolean;
@@ -75,6 +86,19 @@ export interface QuantCalculation {
   statusDetail: string;
   estTokensPerSec: number;
   offloadPercent: number;
+  gpuLayers: number;
+  totalLayers: number;
+  ramOffloadGb: number;
+  layerSplitLabel: string;
+  effectiveBandwidthGbS: number;
+}
+
+export interface RankedModelResult {
+  model: ModelSpec;
+  bestQuant: QuantCalculation;
+  allQuants: QuantCalculation[];
+  score: number;
+  fitTier: 'FULL_GPU' | 'HYBRID' | 'NO_FIT';
 }
 
 export interface RunCommandSet {

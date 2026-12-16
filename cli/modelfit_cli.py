@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-ModelFit CLI — "Will It Run on My PC?"
+ModelFit CLI v0.2.0 — "Will It Run on My PC?"
 Detects local GPU, VRAM, and System RAM (Windows / macOS / Linux),
-fetches Hugging Face config.json (or uses built-in presets), and computes
-GQA-aware KV-Cache, VRAM fit matrix, MoE-aware tokens/sec, and run commands.
+fetches Hugging Face config.json (or uses 28 built-in presets), computes
+GQA/MLA KV-Cache, exact GPU layer split, DDR5 hybrid offload speed,
+and recommends the best local LLMs for your PC.
 
 Zero external dependencies (Python 3.10+ standard library only).
 """
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import re
@@ -19,20 +21,30 @@ import shutil
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
+import webbrowser
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
-BYTES_PER_GIB = 1024 ** 3
-SYSTEM_RAM_BANDWIDTH_GB_S = 52.0
+__version__ = "0.2.0"
 
-QUANT_SPECS = [
-    ("FP16", 16.0, "Lossless full precision"),
-    ("Q8_0", 8.5, "Near-lossless 8-bit"),
-    ("Q6_K", 6.56, "High quality 6-bit"),
-    ("Q4_K_M", 4.85, "Sweet spot 4-bit"),
-    ("Q3_K_M", 3.89, "Compact 3-bit fallback"),
+BYTES_PER_GIB = 1024 ** 3
+SYSTEM_RAM_BANDWIDTH_GB_S = 60.0  # Typical dual-channel DDR5 peak bandwidth
+SYSTEM_RAM_EFFICIENCY = 0.62
+HYBRID_PCIE_OVERHEAD_SEC = 0.004
+DEFAULT_WEB_URL = "http://localhost:5173"
+
+# (quant_id, bits_per_weight, note, quality_score)
+QUANT_SPECS: List[Tuple[str, float, str, int]] = [
+    ("FP16", 16.0, "Lossless full precision", 100),
+    ("Q8_0", 8.5, "Near-lossless 8-bit", 98),
+    ("Q6_K", 6.56, "High quality 6-bit", 95),
+    ("Q4_K_M", 4.85, "Sweet spot 4-bit", 89),
+    ("Q3_K_M", 3.89, "Compact 3-bit fallback", 76),
 ]
+
+VALID_CATEGORIES = ("all", "coding", "reasoning", "chat", "vision", "moe", "lightweight")
 
 # Known GPU bandwidth lookup table (GB/s) for accurate tok/s estimation
 GPU_BANDWIDTH_HINTS: List[Tuple[str, float]] = [
@@ -115,6 +127,7 @@ class ModelConfig:
     num_key_value_heads: int
     head_dim: int
     max_position_embeddings: int
+    categories: Tuple[str, ...] = ("chat",)
     num_local_experts: Optional[int] = None
     num_experts_per_tok: Optional[int] = None
     kv_lora_rank: Optional[int] = None
@@ -135,24 +148,26 @@ PRESET_MODELS: Dict[str, ModelConfig] = {
         num_key_value_heads=4,
         head_dim=128,
         max_position_embeddings=131072,
+        categories=("chat", "lightweight"),
         ollama_tag="qwen2.5:7b",
     ),
-    "meta-llama/Llama-3.1-8B-Instruct": ModelConfig(
-        repo_id="meta-llama/Llama-3.1-8B-Instruct",
-        name="Llama 3.1 8B Instruct",
-        total_params_b=8.03,
-        active_params_b=8.03,
-        hidden_size=4096,
-        num_hidden_layers=32,
-        num_attention_heads=32,
+    "Qwen/Qwen2.5-14B-Instruct": ModelConfig(
+        repo_id="Qwen/Qwen2.5-14B-Instruct",
+        name="Qwen 2.5 14B Instruct",
+        total_params_b=14.77,
+        active_params_b=14.77,
+        hidden_size=5120,
+        num_hidden_layers=48,
+        num_attention_heads=40,
         num_key_value_heads=8,
         head_dim=128,
         max_position_embeddings=131072,
-        ollama_tag="llama3.1:8b",
+        categories=("chat",),
+        ollama_tag="qwen2.5:14b",
     ),
-    "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B": ModelConfig(
-        repo_id="deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
-        name="DeepSeek-R1 Distill Qwen 32B",
+    "Qwen/Qwen2.5-32B-Instruct": ModelConfig(
+        repo_id="Qwen/Qwen2.5-32B-Instruct",
+        name="Qwen 2.5 32B Instruct",
         total_params_b=32.76,
         active_params_b=32.76,
         hidden_size=5120,
@@ -161,35 +176,78 @@ PRESET_MODELS: Dict[str, ModelConfig] = {
         num_key_value_heads=8,
         head_dim=128,
         max_position_embeddings=131072,
-        ollama_tag="deepseek-r1:32b",
+        categories=("chat",),
+        ollama_tag="qwen2.5:32b",
     ),
-    "mistralai/Mistral-7B-Instruct-v0.3": ModelConfig(
-        repo_id="mistralai/Mistral-7B-Instruct-v0.3",
-        name="Mistral 7B Instruct v0.3",
-        total_params_b=7.25,
-        active_params_b=7.25,
+    "Qwen/Qwen2.5-72B-Instruct": ModelConfig(
+        repo_id="Qwen/Qwen2.5-72B-Instruct",
+        name="Qwen 2.5 72B Instruct",
+        total_params_b=72.71,
+        active_params_b=72.71,
+        hidden_size=8192,
+        num_hidden_layers=80,
+        num_attention_heads=64,
+        num_key_value_heads=8,
+        head_dim=128,
+        max_position_embeddings=131072,
+        categories=("chat",),
+        ollama_tag="qwen2.5:72b",
+    ),
+    "Qwen/Qwen2.5-Coder-7B-Instruct": ModelConfig(
+        repo_id="Qwen/Qwen2.5-Coder-7B-Instruct",
+        name="Qwen 2.5 Coder 7B",
+        total_params_b=7.61,
+        active_params_b=7.61,
+        hidden_size=3584,
+        num_hidden_layers=28,
+        num_attention_heads=28,
+        num_key_value_heads=4,
+        head_dim=128,
+        max_position_embeddings=131072,
+        categories=("coding", "lightweight"),
+        ollama_tag="qwen2.5-coder:7b",
+    ),
+    "Qwen/Qwen2.5-Coder-14B-Instruct": ModelConfig(
+        repo_id="Qwen/Qwen2.5-Coder-14B-Instruct",
+        name="Qwen 2.5 Coder 14B",
+        total_params_b=14.77,
+        active_params_b=14.77,
+        hidden_size=5120,
+        num_hidden_layers=48,
+        num_attention_heads=40,
+        num_key_value_heads=8,
+        head_dim=128,
+        max_position_embeddings=131072,
+        categories=("coding",),
+        ollama_tag="qwen2.5-coder:14b",
+    ),
+    "Qwen/Qwen2.5-Coder-32B-Instruct": ModelConfig(
+        repo_id="Qwen/Qwen2.5-Coder-32B-Instruct",
+        name="Qwen 2.5 Coder 32B",
+        total_params_b=32.76,
+        active_params_b=32.76,
+        hidden_size=5120,
+        num_hidden_layers=64,
+        num_attention_heads=40,
+        num_key_value_heads=8,
+        head_dim=128,
+        max_position_embeddings=131072,
+        categories=("coding",),
+        ollama_tag="qwen2.5-coder:32b",
+    ),
+    "Qwen/Qwen3-8B": ModelConfig(
+        repo_id="Qwen/Qwen3-8B",
+        name="Qwen3 8B",
+        total_params_b=8.19,
+        active_params_b=8.19,
         hidden_size=4096,
-        num_hidden_layers=32,
+        num_hidden_layers=36,
         num_attention_heads=32,
         num_key_value_heads=8,
         head_dim=128,
-        max_position_embeddings=32768,
-        ollama_tag="mistral:7b",
-    ),
-    "mistralai/Mixtral-8x7B-Instruct-v0.1": ModelConfig(
-        repo_id="mistralai/Mixtral-8x7B-Instruct-v0.1",
-        name="Mixtral 8x7B Instruct (MoE)",
-        total_params_b=46.7,
-        active_params_b=12.9,
-        hidden_size=4096,
-        num_hidden_layers=32,
-        num_attention_heads=32,
-        num_key_value_heads=8,
-        head_dim=128,
-        max_position_embeddings=32768,
-        num_local_experts=8,
-        num_experts_per_tok=2,
-        ollama_tag="mixtral:8x7b",
+        max_position_embeddings=131072,
+        categories=("chat", "reasoning", "lightweight"),
+        ollama_tag="qwen3:8b",
     ),
     "Qwen/Qwen3-30B-A3B": ModelConfig(
         repo_id="Qwen/Qwen3-30B-A3B",
@@ -202,13 +260,70 @@ PRESET_MODELS: Dict[str, ModelConfig] = {
         num_key_value_heads=4,
         head_dim=128,
         max_position_embeddings=131072,
+        categories=("moe", "chat", "reasoning"),
         num_local_experts=128,
         num_experts_per_tok=8,
         ollama_tag="qwen3:30b-a3b",
     ),
-    "meta-llama/Llama-3.3-70B-Instruct": ModelConfig(
-        repo_id="meta-llama/Llama-3.3-70B-Instruct",
-        name="Llama 3.3 70B Instruct",
+    "Qwen/Qwen2.5-VL-7B-Instruct": ModelConfig(
+        repo_id="Qwen/Qwen2.5-VL-7B-Instruct",
+        name="Qwen 2.5 VL 7B",
+        total_params_b=8.29,
+        active_params_b=8.29,
+        hidden_size=3584,
+        num_hidden_layers=28,
+        num_attention_heads=28,
+        num_key_value_heads=4,
+        head_dim=128,
+        max_position_embeddings=128000,
+        categories=("vision", "lightweight"),
+        ollama_tag="qwen2.5vl:7b",
+    ),
+    "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B": ModelConfig(
+        repo_id="deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
+        name="DeepSeek-R1 Qwen 7B",
+        total_params_b=7.61,
+        active_params_b=7.61,
+        hidden_size=3584,
+        num_hidden_layers=28,
+        num_attention_heads=28,
+        num_key_value_heads=4,
+        head_dim=128,
+        max_position_embeddings=131072,
+        categories=("reasoning", "lightweight"),
+        ollama_tag="deepseek-r1:7b",
+    ),
+    "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B": ModelConfig(
+        repo_id="deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
+        name="DeepSeek-R1 Qwen 14B",
+        total_params_b=14.77,
+        active_params_b=14.77,
+        hidden_size=5120,
+        num_hidden_layers=48,
+        num_attention_heads=40,
+        num_key_value_heads=8,
+        head_dim=128,
+        max_position_embeddings=131072,
+        categories=("reasoning",),
+        ollama_tag="deepseek-r1:14b",
+    ),
+    "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B": ModelConfig(
+        repo_id="deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+        name="DeepSeek-R1 Qwen 32B",
+        total_params_b=32.76,
+        active_params_b=32.76,
+        hidden_size=5120,
+        num_hidden_layers=64,
+        num_attention_heads=40,
+        num_key_value_heads=8,
+        head_dim=128,
+        max_position_embeddings=131072,
+        categories=("reasoning",),
+        ollama_tag="deepseek-r1:32b",
+    ),
+    "deepseek-ai/DeepSeek-R1-Distill-Llama-70B": ModelConfig(
+        repo_id="deepseek-ai/DeepSeek-R1-Distill-Llama-70B",
+        name="DeepSeek-R1 Llama 70B",
         total_params_b=70.55,
         active_params_b=70.55,
         hidden_size=8192,
@@ -217,7 +332,8 @@ PRESET_MODELS: Dict[str, ModelConfig] = {
         num_key_value_heads=8,
         head_dim=128,
         max_position_embeddings=131072,
-        ollama_tag="llama3.3:70b",
+        categories=("reasoning",),
+        ollama_tag="deepseek-r1:70b",
     ),
     "deepseek-ai/DeepSeek-R1": ModelConfig(
         repo_id="deepseek-ai/DeepSeek-R1",
@@ -230,11 +346,196 @@ PRESET_MODELS: Dict[str, ModelConfig] = {
         num_key_value_heads=128,
         head_dim=128,
         max_position_embeddings=163840,
+        categories=("reasoning", "moe"),
         num_local_experts=256,
         num_experts_per_tok=8,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
         ollama_tag="deepseek-r1:671b",
+    ),
+    "meta-llama/Llama-3.2-3B-Instruct": ModelConfig(
+        repo_id="meta-llama/Llama-3.2-3B-Instruct",
+        name="Llama 3.2 3B Instruct",
+        total_params_b=3.21,
+        active_params_b=3.21,
+        hidden_size=3072,
+        num_hidden_layers=28,
+        num_attention_heads=24,
+        num_key_value_heads=8,
+        head_dim=128,
+        max_position_embeddings=131072,
+        categories=("chat", "lightweight"),
+        ollama_tag="llama3.2:3b",
+    ),
+    "meta-llama/Llama-3.1-8B-Instruct": ModelConfig(
+        repo_id="meta-llama/Llama-3.1-8B-Instruct",
+        name="Llama 3.1 8B Instruct",
+        total_params_b=8.03,
+        active_params_b=8.03,
+        hidden_size=4096,
+        num_hidden_layers=32,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        max_position_embeddings=131072,
+        categories=("chat", "lightweight"),
+        ollama_tag="llama3.1:8b",
+    ),
+    "meta-llama/Llama-3.2-11B-Vision-Instruct": ModelConfig(
+        repo_id="meta-llama/Llama-3.2-11B-Vision-Instruct",
+        name="Llama 3.2 11B Vision",
+        total_params_b=10.7,
+        active_params_b=10.7,
+        hidden_size=4096,
+        num_hidden_layers=40,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        max_position_embeddings=131072,
+        categories=("vision", "chat"),
+        ollama_tag="llama3.2-vision:11b",
+    ),
+    "meta-llama/Llama-3.3-70B-Instruct": ModelConfig(
+        repo_id="meta-llama/Llama-3.3-70B-Instruct",
+        name="Llama 3.3 70B Instruct",
+        total_params_b=70.55,
+        active_params_b=70.55,
+        hidden_size=8192,
+        num_hidden_layers=80,
+        num_attention_heads=64,
+        num_key_value_heads=8,
+        head_dim=128,
+        max_position_embeddings=131072,
+        categories=("chat",),
+        ollama_tag="llama3.3:70b",
+    ),
+    "google/gemma-3-4b-it": ModelConfig(
+        repo_id="google/gemma-3-4b-it",
+        name="Gemma 3 4B IT",
+        total_params_b=4.3,
+        active_params_b=4.3,
+        hidden_size=2560,
+        num_hidden_layers=34,
+        num_attention_heads=8,
+        num_key_value_heads=4,
+        head_dim=256,
+        max_position_embeddings=131072,
+        categories=("vision", "chat", "lightweight"),
+        ollama_tag="gemma3:4b",
+    ),
+    "google/gemma-3-12b-it": ModelConfig(
+        repo_id="google/gemma-3-12b-it",
+        name="Gemma 3 12B IT",
+        total_params_b=12.2,
+        active_params_b=12.2,
+        hidden_size=3840,
+        num_hidden_layers=48,
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=256,
+        max_position_embeddings=131072,
+        categories=("vision", "chat"),
+        ollama_tag="gemma3:12b",
+    ),
+    "google/gemma-3-27b-it": ModelConfig(
+        repo_id="google/gemma-3-27b-it",
+        name="Gemma 3 27B IT",
+        total_params_b=27.4,
+        active_params_b=27.4,
+        hidden_size=5376,
+        num_hidden_layers=62,
+        num_attention_heads=32,
+        num_key_value_heads=16,
+        head_dim=128,
+        max_position_embeddings=131072,
+        categories=("vision", "chat"),
+        ollama_tag="gemma3:27b",
+    ),
+    "microsoft/Phi-4-mini-instruct": ModelConfig(
+        repo_id="microsoft/Phi-4-mini-instruct",
+        name="Phi-4 Mini 3.8B",
+        total_params_b=3.84,
+        active_params_b=3.84,
+        hidden_size=3072,
+        num_hidden_layers=32,
+        num_attention_heads=24,
+        num_key_value_heads=8,
+        head_dim=128,
+        max_position_embeddings=131072,
+        categories=("lightweight", "reasoning", "chat"),
+        ollama_tag="phi4-mini:3.8b",
+    ),
+    "microsoft/phi-4": ModelConfig(
+        repo_id="microsoft/phi-4",
+        name="Phi-4 14B",
+        total_params_b=14.66,
+        active_params_b=14.66,
+        hidden_size=5120,
+        num_hidden_layers=40,
+        num_attention_heads=40,
+        num_key_value_heads=10,
+        head_dim=128,
+        max_position_embeddings=16384,
+        categories=("reasoning", "coding", "chat"),
+        ollama_tag="phi4:14b",
+    ),
+    "mistralai/Mistral-7B-Instruct-v0.3": ModelConfig(
+        repo_id="mistralai/Mistral-7B-Instruct-v0.3",
+        name="Mistral 7B Instruct v0.3",
+        total_params_b=7.25,
+        active_params_b=7.25,
+        hidden_size=4096,
+        num_hidden_layers=32,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        max_position_embeddings=32768,
+        categories=("chat", "lightweight"),
+        ollama_tag="mistral:7b",
+    ),
+    "mistralai/Ministral-8B-Instruct-2410": ModelConfig(
+        repo_id="mistralai/Ministral-8B-Instruct-2410",
+        name="Ministral 8B Instruct",
+        total_params_b=8.02,
+        active_params_b=8.02,
+        hidden_size=4096,
+        num_hidden_layers=36,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        max_position_embeddings=131072,
+        categories=("chat", "lightweight"),
+        ollama_tag="ministral:8b",
+    ),
+    "mistralai/Mistral-Small-24B-Instruct-2501": ModelConfig(
+        repo_id="mistralai/Mistral-Small-24B-Instruct-2501",
+        name="Mistral Small 3 24B",
+        total_params_b=23.6,
+        active_params_b=23.6,
+        hidden_size=5120,
+        num_hidden_layers=40,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        max_position_embeddings=32768,
+        categories=("chat", "coding"),
+        ollama_tag="mistral-small:24b",
+    ),
+    "mistralai/Mixtral-8x7B-Instruct-v0.1": ModelConfig(
+        repo_id="mistralai/Mixtral-8x7B-Instruct-v0.1",
+        name="Mixtral 8x7B (MoE)",
+        total_params_b=46.7,
+        active_params_b=12.9,
+        hidden_size=4096,
+        num_hidden_layers=32,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        max_position_embeddings=32768,
+        categories=("moe", "chat"),
+        num_local_experts=8,
+        num_experts_per_tok=2,
+        ollama_tag="mixtral:8x7b",
     ),
 }
 
@@ -437,7 +738,6 @@ def estimate_params_from_config(cfg: Dict[str, Any]) -> Tuple[float, float, Opti
 def resolve_model(model_arg: str, offline: bool = False) -> ModelConfig:
     repo_id = parse_repo_id(model_arg)
 
-    # Case-insensitive preset lookup
     preset_match = None
     for k, v in PRESET_MODELS.items():
         if k.lower() == repo_id.lower() or v.name.lower() == repo_id.lower():
@@ -449,7 +749,7 @@ def resolve_model(model_arg: str, offline: bool = False) -> ModelConfig:
 
     if not offline and "/" in repo_id:
         url = f"https://huggingface.co/{repo_id}/resolve/main/config.json"
-        req = urllib.request.Request(url, headers={"User-Agent": "ModelFit-CLI/0.1"})
+        req = urllib.request.Request(url, headers={"User-Agent": f"ModelFit-CLI/{__version__}"})
         try:
             with urllib.request.urlopen(req, timeout=8) as resp:
                 raw = json.loads(resp.read().decode("utf-8"))
@@ -470,6 +770,7 @@ def resolve_model(model_arg: str, offline: bool = False) -> ModelConfig:
                     num_key_value_heads=n_kv,
                     head_dim=head_dim,
                     max_position_embeddings=int(cfg.get("max_position_embeddings", 32768)),
+                    categories=preset_match.categories if preset_match else ("chat",),
                     num_local_experts=n_exp,
                     num_experts_per_tok=k_exp,
                     kv_lora_rank=cfg.get("kv_lora_rank"),
@@ -524,9 +825,12 @@ def compute_matrix(
     usable_ram_offload = 0.0 if hw.unified_memory else hw.system_ram_gb * 0.72
     kv_gb = calculate_kv_cache_gb(model, context_length, kv_dtype)
     bw_eff = 0.74 if hw.unified_memory else 0.70
+    eff_gpu_bw = total_bw * bw_eff
+    eff_ram_bw = SYSTEM_RAM_BANDWIDTH_GB_S * SYSTEM_RAM_EFFICIENCY
+    total_layers = max(1, model.num_hidden_layers)
 
     rows: List[Dict[str, Any]] = []
-    for q_id, bpw, note in QUANT_SPECS:
+    for q_id, bpw, note, q_score in QUANT_SPECS:
         weights_gb = (model.total_params_b * 1e9 * bpw / 8.0) / BYTES_PER_GIB
         overhead_gb = 0.5 + min(2.4, 0.045 * weights_gb + (context_length / 131072.0) * 0.45)
         total_gb = weights_gb + kv_gb + overhead_gb
@@ -534,31 +838,46 @@ def compute_matrix(
         active_weight_gb = (model.active_params_b * 1e9 * bpw / 8.0) / BYTES_PER_GIB
         active_read_gb = active_weight_gb + kv_gb * 0.35
 
+        gpu_layers = total_layers
+        ram_offload_gb = 0.0
+
         if usable_vram > 0 and total_gb <= usable_vram * 0.90:
             verdict = "FIT"
             color = "green"
-            label = "Full GPU Fit"
-            tok_s = (total_bw * bw_eff) / max(0.05, active_read_gb)
+            label = f"Full GPU ({total_layers}/{total_layers})"
+            tok_s = eff_gpu_bw / max(0.05, active_read_gb)
         elif usable_vram > 0 and total_gb <= usable_vram:
             verdict = "TIGHT"
             color = "yellow"
-            label = "Tight VRAM Fit"
-            tok_s = ((total_bw * bw_eff) / max(0.05, active_read_gb)) * 0.94
+            label = f"Tight GPU ({total_layers}/{total_layers})"
+            tok_s = (eff_gpu_bw / max(0.05, active_read_gb)) * 0.94
         elif not hw.unified_memory and total_gb <= usable_vram + usable_ram_offload:
             verdict = "OFFLOAD"
             color = "yellow"
-            overflow = max(0.0, total_gb - usable_vram)
-            offload_pct = min(100, max(5, round((overflow / max(0.1, weights_gb)) * 100)))
-            label = f"CPU/RAM Offload ({offload_pct}%)"
-            gpu_frac = max(0.0, 1.0 - offload_pct / 100.0) if usable_vram > 0 else 0.0
-            ram_frac = 1.0 - gpu_frac
-            gpu_t = (active_read_gb * gpu_frac) / max(1.0, total_bw * bw_eff) if gpu_frac > 0 else 0.0
-            ram_t = (active_read_gb * ram_frac) / (SYSTEM_RAM_BANDWIDTH_GB_S * 0.65)
-            tok_s = 1.0 / max(0.001, gpu_t + ram_t)
+            ram_offload_gb = max(0.1, total_gb - usable_vram)
+            avail_for_layers = max(0.0, usable_vram - overhead_gb)
+            mem_per_layer = max(0.01, (weights_gb + kv_gb) / total_layers)
+            if usable_vram > overhead_gb:
+                gpu_layers = max(0, min(total_layers - 1, int(math.floor(avail_for_layers / mem_per_layer))))
+            else:
+                gpu_layers = 0
+            ram_layers = total_layers - gpu_layers
+            gpu_frac = gpu_layers / total_layers
+            ram_frac = ram_layers / total_layers
+            gpu_t = (active_read_gb * gpu_frac) / max(1.0, eff_gpu_bw) if gpu_frac > 0 else 0.0
+            ram_t = (active_read_gb * ram_frac) / max(1.0, eff_ram_bw)
+            pcie_t = HYBRID_PCIE_OVERHEAD_SEC if (gpu_layers > 0 and ram_layers > 0) else 0.0
+            tok_s = 1.0 / max(0.001, gpu_t + ram_t + pcie_t)
+            label = (
+                f"Hybrid ({gpu_layers}/{total_layers} GPU)"
+                if gpu_layers > 0
+                else "CPU/RAM Only"
+            )
         else:
             verdict = "NO_FIT"
             color = "red"
             label = "Out of Memory"
+            gpu_layers = 0
             tok_s = 0.0
 
         tok_s = min(380.0, tok_s)
@@ -566,11 +885,15 @@ def compute_matrix(
             {
                 "quant": q_id,
                 "note": note,
+                "quality_score": q_score,
                 "weights_gb": round(weights_gb, 2),
                 "kv_cache_gb": round(kv_gb, 2),
                 "overhead_gb": round(overhead_gb, 2),
                 "total_vram_gb": round(total_gb, 2),
                 "usable_vram_gb": round(usable_vram, 2),
+                "ram_offload_gb": round(ram_offload_gb, 2),
+                "gpu_layers": gpu_layers,
+                "total_layers": total_layers,
                 "est_tok_s": round(tok_s, 1),
                 "verdict": verdict,
                 "color": color,
@@ -580,20 +903,226 @@ def compute_matrix(
     return rows
 
 
+def pick_best_quant(matrix: List[Dict[str, Any]]) -> Dict[str, Any]:
+    return (
+        next((r for r in matrix if r["verdict"] == "FIT"), None)
+        or next((r for r in matrix if r["verdict"] == "TIGHT"), None)
+        or next((r for r in matrix if r["verdict"] == "OFFLOAD" and r["quant"] == "Q4_K_M"), None)
+        or next((r for r in matrix if r["verdict"] == "OFFLOAD"), None)
+        or matrix[3]
+    )
+
+
+def score_model_for_hw(model: ModelConfig, best: Dict[str, Any]) -> float:
+    verdict = best["verdict"]
+    if verdict == "NO_FIT":
+        return 0.0
+    tier_base = 1000.0 if verdict == "FIT" else (920.0 if verdict == "TIGHT" else 420.0)
+    param_score = math.log2(1.0 + model.total_params_b) * 42.0
+    quality_bonus = (best["quality_score"] - 70.0) * 2.5
+    speed_bonus = min(200.0, math.log2(1.0 + best["est_tok_s"]) * 34.0)
+    slow_penalty = -140.0 if best["est_tok_s"] < 5.0 else 0.0
+    return round(tier_base + param_score + quality_bonus + speed_bonus + slow_penalty, 1)
+
+
+def build_web_url(
+    base_url: str,
+    hw: HardwareInfo,
+    context_length: int,
+    model_repo: Optional[str] = None,
+    mode: Optional[str] = None,
+) -> str:
+    params: Dict[str, str] = {
+        "vram": str(round(hw.vram_gb * (1 if hw.unified_memory else hw.gpu_count), 1)),
+        "ram": str(round(hw.system_ram_gb, 1)),
+        "bw": str(round(hw.bandwidth_gb_s)),
+        "context": str(context_length),
+    }
+    if model_repo:
+        params["model"] = model_repo
+    if mode:
+        params["mode"] = mode
+    return f"{base_url.rstrip('/')}/?{urllib.parse.urlencode(params)}"
+
+
 def ansi(text: str, code: str, enabled: bool) -> str:
     return f"\033[{code}m{text}\033[0m" if enabled else text
 
 
+def apply_hw_overrides(hw: HardwareInfo, args: argparse.Namespace) -> HardwareInfo:
+    if args.vram is not None:
+        hw.vram_gb = args.vram
+        hw.gpu_name = f"Custom Override ({args.vram} GB VRAM)"
+        hw.bandwidth_gb_s = args.bandwidth or guess_bandwidth("", args.vram)
+        hw.unified_memory = False
+        hw.gpu_count = 1
+    if args.ram is not None:
+        hw.system_ram_gb = args.ram
+    if args.bandwidth is not None:
+        hw.bandwidth_gb_s = args.bandwidth
+    return hw
+
+
+def run_recommend(argv: List[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="modelfit recommend",
+        description="Reverse Search: Auto-detect your PC hardware and rank the best local LLMs.",
+    )
+    parser.add_argument(
+        "--category",
+        choices=list(VALID_CATEGORIES),
+        default="all",
+        help="Filter models by category (default: all)",
+    )
+    parser.add_argument(
+        "-c",
+        "--context",
+        type=int,
+        default=8192,
+        help="Context length in tokens (default: 8192)",
+    )
+    parser.add_argument(
+        "--kv-dtype",
+        choices=["FP16", "Q8_0"],
+        default="FP16",
+        help="KV cache precision (default: FP16)",
+    )
+    parser.add_argument("--top", type=int, default=12, help="Number of models to display (default: 12)")
+    parser.add_argument("--gpu-only", action="store_true", help="Only show Full GPU Fit models")
+    parser.add_argument("--vram", type=float, default=None, help="Override GPU VRAM in GB")
+    parser.add_argument("--ram", type=float, default=None, help="Override System RAM in GB")
+    parser.add_argument("--bandwidth", type=float, default=None, help="Override GPU bandwidth in GB/s")
+    parser.add_argument("--open", action="store_true", help="Open ModelFit web UI with your hardware params")
+    parser.add_argument("--web-url", default=DEFAULT_WEB_URL, help=f"Base web URL for --open (default: {DEFAULT_WEB_URL})")
+    parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
+
+    args = parser.parse_args(argv)
+    hw = apply_hw_overrides(detect_hardware(), args)
+
+    ranked: List[Dict[str, Any]] = []
+    for model in PRESET_MODELS.values():
+        if args.category != "all" and args.category not in model.categories:
+            continue
+        matrix = compute_matrix(model, hw, args.context, args.kv_dtype)
+        best = pick_best_quant(matrix)
+        if best["verdict"] == "NO_FIT":
+            continue
+        if args.gpu_only and best["verdict"] == "OFFLOAD":
+            continue
+        score = score_model_for_hw(model, best)
+        ollama_cmd = (
+            f"ollama run {model.ollama_tag}"
+            if model.ollama_tag
+            else f"ollama run hf.co/{model.repo_id}:{best['quant']}"
+        )
+        ranked.append(
+            {
+                "repo_id": model.repo_id,
+                "name": model.name,
+                "params_b": model.total_params_b,
+                "active_params_b": model.active_params_b,
+                "categories": list(model.categories),
+                "score": score,
+                "best": best,
+                "ollama_cmd": ollama_cmd,
+            }
+        )
+
+    ranked.sort(key=lambda x: x["score"], reverse=True)
+    shown = ranked[: max(1, args.top)]
+
+    if args.open:
+        url = build_web_url(args.web_url, hw, args.context, mode="reverse")
+        webbrowser.open(url)
+        if not args.json:
+            print(f"  Opened ModelFit Web UI: {url}")
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "version": __version__,
+                    "hardware": asdict(hw),
+                    "category": args.category,
+                    "context_length": args.context,
+                    "kv_dtype": args.kv_dtype,
+                    "total_compatible": len(ranked),
+                    "recommendations": shown,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    use_color = (not args.no_color) and sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+    full_gpu_n = sum(1 for r in ranked if r["best"]["verdict"] in ("FIT", "TIGHT"))
+    hybrid_n = sum(1 for r in ranked if r["best"]["verdict"] == "OFFLOAD")
+
+    print()
+    print(ansi(f"  MODELFIT v{__version__} -- Best Models for My PC", "1;35", use_color))
+    print("  " + "-" * 104)
+    gpu_str = f"{hw.gpu_count}x {hw.gpu_name}" if hw.gpu_count > 1 else hw.gpu_name
+    print(
+        f"  Hardware : {ansi(gpu_str, '1;37', use_color)} | "
+        f"VRAM: {hw.vram_gb * hw.gpu_count:.1f} GB | RAM: {hw.system_ram_gb:.1f} GB | "
+        f"BW: {hw.bandwidth_gb_s:.0f} GB/s"
+    )
+    print(
+        f"  Filter   : Category={args.category} | Context={args.context:,} | KV={args.kv_dtype} | "
+        f"Compatible: {full_gpu_n} Full GPU, {hybrid_n} Hybrid Offload"
+    )
+    print("  " + "-" * 104)
+    print(
+        f"  {'#':<3} {'MODEL':<26} {'QUANT':<7} {'STATUS':<19} {'VRAM':>8} {'SPEED':>11}   {'OLLAMA COMMAND'}"
+    )
+    print("  " + "-" * 104)
+
+    color_map = {"green": "1;32", "yellow": "1;33", "red": "1;31"}
+    if not shown:
+        print("  No compatible models found for this filter. Try removing --gpu-only or lowering --context.")
+    else:
+        for idx, item in enumerate(shown, start=1):
+            b = item["best"]
+            status_raw = b["label"]
+            status_col = ansi(f"{status_raw:<19}", color_map[b["color"]], use_color)
+            speed_str = f"~{b['est_tok_s']:.1f} tok/s"
+            name_trunc = item["name"][:25]
+            print(
+                f"  {idx:<3} {name_trunc:<26} {b['quant']:<7} {status_col} "
+                f"{b['total_vram_gb']:>5.1f} GB {speed_str:>11}   {ansi(item['ollama_cmd'], '36', use_color)}"
+            )
+
+    print("  " + "-" * 104)
+    if shown:
+        top_item = shown[0]
+        print(
+            f"  Top Pick : {ansi(top_item['name'], '1;37', use_color)} ({top_item['best']['quant']}) -> "
+            f"{ansi(top_item['ollama_cmd'], '1;36', use_color)}"
+        )
+    print()
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+
+    # Dispatch `recommend` subcommand cleanly while keeping full backwards compatibility
+    if raw_argv and raw_argv[0].lower() == "recommend":
+        return run_recommend(raw_argv[1:])
+
     parser = argparse.ArgumentParser(
         prog="modelfit",
-        description="ModelFit CLI — Check if any Hugging Face LLM runs on your local GPU/RAM.",
+        description=(
+            "ModelFit CLI — Check if any Hugging Face LLM runs on your local GPU/RAM, "
+            "or run `modelfit recommend` to rank the best models for your PC."
+        ),
     )
     parser.add_argument(
         "model",
         nargs="?",
         default="Qwen/Qwen2.5-7B-Instruct",
-        help="Hugging Face repo ID or URL (default: Qwen/Qwen2.5-7B-Instruct)",
+        help="Hugging Face repo ID/URL, or 'recommend' subcommand (default: Qwen/Qwen2.5-7B-Instruct)",
     )
     parser.add_argument(
         "-c",
@@ -613,27 +1142,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--bandwidth", type=float, default=None, help="Override GPU bandwidth in GB/s")
     parser.add_argument("--offline", action="store_true", help="Use built-in presets without network")
     parser.add_argument("--list-models", action="store_true", help="List built-in preset models and exit")
+    parser.add_argument("--open", action="store_true", help="Open ModelFit web UI with model & hardware params")
+    parser.add_argument("--web-url", default=DEFAULT_WEB_URL, help=f"Base web URL for --open (default: {DEFAULT_WEB_URL})")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
+    parser.add_argument("--version", action="version", version=f"modelfit {__version__}")
 
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     if args.list_models:
-        print("Built-in ModelFit Presets:")
+        print(f"Built-in ModelFit Presets ({len(PRESET_MODELS)} models):")
         for repo_id, m in PRESET_MODELS.items():
             moe = f" | MoE {m.active_params_b}B active" if m.num_local_experts else ""
-            print(f"  - {repo_id:<42} ({m.total_params_b}B{moe})")
+            cats = ", ".join(m.categories)
+            print(f"  - {repo_id:<44} ({m.total_params_b:>5.1f}B{moe}) [{cats}]")
         return 0
 
-    hw = detect_hardware()
-    if args.vram is not None:
-        hw.vram_gb = args.vram
-        hw.gpu_name = f"Custom Override ({args.vram} GB VRAM)"
-        hw.bandwidth_gb_s = args.bandwidth or guess_bandwidth("", args.vram)
-    if args.ram is not None:
-        hw.system_ram_gb = args.ram
-    if args.bandwidth is not None:
-        hw.bandwidth_gb_s = args.bandwidth
+    hw = apply_hw_overrides(detect_hardware(), args)
 
     try:
         model = resolve_model(args.model, offline=args.offline)
@@ -642,17 +1167,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     matrix = compute_matrix(model, hw, args.context, args.kv_dtype)
-    best = (
-        next((r for r in matrix if r["verdict"] == "FIT"), None)
-        or next((r for r in matrix if r["verdict"] == "TIGHT"), None)
-        or next((r for r in matrix if r["verdict"] == "OFFLOAD"), None)
-        or matrix[3]
-    )
+    best = pick_best_quant(matrix)
+
+    if args.open:
+        url = build_web_url(args.web_url, hw, args.context, model_repo=model.repo_id)
+        webbrowser.open(url)
+        if not args.json:
+            print(f"  Opened ModelFit Web UI: {url}")
 
     if args.json:
         print(
             json.dumps(
                 {
+                    "version": __version__,
                     "hardware": asdict(hw),
                     "model": asdict(model),
                     "context_length": args.context,
@@ -668,8 +1195,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     use_color = (not args.no_color) and sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 
     print()
-    print(ansi("  MODELFIT — Will It Run on My PC?", "1;35", use_color))
-    print("  " + "-" * 74)
+    print(ansi(f"  MODELFIT v{__version__} -- Will It Run on My PC?", "1;35", use_color))
+    print("  " + "-" * 80)
     gpu_str = f"{hw.gpu_count}x {hw.gpu_name}" if hw.gpu_count > 1 else hw.gpu_name
     print(
         f"  Hardware : {ansi(gpu_str, '1;37', use_color)} | "
@@ -683,38 +1210,39 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     print(
         f"  Model    : {ansi(model.repo_id, '1;36', use_color)} [{model.source}] "
-        f"— {model.total_params_b}B{moe_info}"
+        f"-- {model.total_params_b}B{moe_info}"
     )
     print(
         f"  Context  : {args.context:,} tokens | KV Cache: {args.kv_dtype} | "
         f"GQA Heads: {model.num_attention_heads}Q / {model.num_key_value_heads}KV"
     )
-    print("  " + "-" * 74)
+    print("  " + "-" * 80)
     print(
         f"  {'QUANT':<8} {'WEIGHTS':>9} {'KV CACHE':>10} {'TOTAL':>9} {'EST. SPEED':>12}   {'VERDICT'}"
     )
-    print("  " + "-" * 74)
+    print("  " + "-" * 80)
 
     color_map = {"green": "1;32", "yellow": "1;33", "red": "1;31"}
     for r in matrix:
-        speed = f"{r['est_tok_s']:.1f} tok/s" if r["est_tok_s"] > 0 else "N/A"
+        speed = f"~{r['est_tok_s']:.1f} tok/s" if r["est_tok_s"] > 0 else "N/A"
         verdict_str = ansi(r["label"], color_map[r["color"]], use_color)
         print(
             f"  {r['quant']:<8} {r['weights_gb']:>6.2f} GB {r['kv_cache_gb']:>7.2f} GB "
             f"{r['total_vram_gb']:>6.2f} GB {speed:>12}   {verdict_str}"
         )
 
-    print("  " + "-" * 74)
+    print("  " + "-" * 80)
     ollama_cmd = (
         f"ollama run {model.ollama_tag}"
         if model.ollama_tag
         else f"ollama run hf.co/{model.repo_id}:{best['quant']}"
     )
+    gpu_layers_flag = best["gpu_layers"] if best["verdict"] == "OFFLOAD" else 999
     print(f"  Recommended : {ansi(best['quant'], '1;33', use_color)} ({best['label']})")
     print(f"  Quick Run   : {ansi(ollama_cmd, '36', use_color)}")
     print(
         f"  llama.cpp   : llama-server -hf {model.repo_id}:{best['quant']} "
-        f"--ctx-size {args.context} --flash-attn"
+        f"--ctx-size {args.context} --n-gpu-layers {gpu_layers_flag} --flash-attn"
     )
     print()
     return 0

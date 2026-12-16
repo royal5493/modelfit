@@ -1,7 +1,7 @@
 {
   "name": "modelfit",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "Will It Run on My PC? Hugging Face Hardware & Local AI Calculator",
   "scripts": {

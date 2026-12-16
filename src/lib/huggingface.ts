@@ -127,7 +127,7 @@ export async function fetchHuggingFaceModel(input: string): Promise<ModelSpec> {
 
   if (response.status === 401 || response.status === 403) {
     throw new Error(
-      `Repo "${repoId}" is gated on Hugging Face (requires HF token). Try one of our 14 pre-loaded models or an ungated mirror.`
+      `Repo "${repoId}" is gated on Hugging Face (requires HF token). Try one of our 28 pre-loaded models or an ungated mirror.`
     );
   }
 

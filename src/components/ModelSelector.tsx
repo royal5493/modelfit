@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Search,
   Sparkles,
@@ -9,8 +9,8 @@ import {
   ExternalLink,
   Boxes,
 } from 'lucide-react';
-import { ModelSpec } from '../types';
-import { PRESET_MODELS } from '../data/models';
+import { ModelCategory, ModelSpec } from '../types';
+import { MODEL_CATEGORIES, PRESET_MODELS } from '../data/models';
 import { fetchHuggingFaceModel } from '../lib/huggingface';
 
 interface ModelSelectorProps {
@@ -26,6 +26,12 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastFetchedId, setLastFetchedId] = useState<string | null>(null);
+  const [activeCategory, setActiveCategory] = useState<'All' | ModelCategory>('All');
+
+  const filteredPresets = useMemo(() => {
+    if (activeCategory === 'All') return PRESET_MODELS;
+    return PRESET_MODELS.filter((m) => m.categories?.includes(activeCategory));
+  }, [activeCategory]);
 
   const handleFetch = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -128,10 +134,28 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
           <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
             Trending Pre-Loaded Models (1-Click)
           </span>
-          <span className="text-[11px] text-slate-500">{PRESET_MODELS.length} verified configs</span>
+          <span className="text-[11px] text-slate-500">
+            {filteredPresets.length} / {PRESET_MODELS.length} verified configs
+          </span>
         </div>
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          {PRESET_MODELS.map((m) => {
+        <div className="mb-2.5 flex flex-wrap gap-1.5">
+          {MODEL_CATEGORIES.map((cat) => (
+            <button
+              key={cat}
+              type="button"
+              onClick={() => setActiveCategory(cat)}
+              className={`rounded-full px-2.5 py-0.5 text-[10px] font-medium transition ${
+                activeCategory === cat
+                  ? 'border border-violet-400/50 bg-violet-500/20 text-violet-100'
+                  : 'border border-white/10 bg-white/[0.04] text-slate-400 hover:border-white/20 hover:text-white'
+              }`}
+            >
+              {cat}
+            </button>
+          ))}
+        </div>
+        <div className="grid max-h-64 grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2">
+          {filteredPresets.map((m) => {
             const active = selectedModel.id === m.id;
             return (
               <button

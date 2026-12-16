@@ -145,14 +145,21 @@ export const FitMatrix: React.FC<FitMatrixProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 rounded-xl border border-white/10 bg-black/30 px-3 py-1.5">
-            <Zap className="h-4 w-4 text-amber-300" />
-            <span className="font-mono text-sm font-bold text-white">
-              {activeCalc.estTokensPerSec > 0
-                ? `~${activeCalc.estTokensPerSec.toFixed(1)} tok/s`
-                : 'N/A'}
-            </span>
-            <span className="text-[11px] text-slate-400">est. speed</span>
+          <div className="flex flex-wrap items-center gap-2">
+            {activeCalc.verdict !== 'NO_FIT' && (
+              <div className="rounded-xl border border-violet-400/25 bg-violet-500/10 px-3 py-1.5 font-mono text-xs text-violet-200">
+                {activeCalc.gpuLayers}/{activeCalc.totalLayers} layers on GPU
+              </div>
+            )}
+            <div className="flex items-center gap-2 rounded-xl border border-white/10 bg-black/30 px-3 py-1.5">
+              <Zap className="h-4 w-4 text-amber-300" />
+              <span className="font-mono text-sm font-bold text-white">
+                {activeCalc.estTokensPerSec > 0
+                  ? `~${activeCalc.estTokensPerSec.toFixed(1)} tok/s`
+                  : 'N/A'}
+              </span>
+              <span className="text-[11px] text-slate-400">est. speed</span>
+            </div>
           </div>
         </div>
 
@@ -222,9 +229,14 @@ export const FitMatrix: React.FC<FitMatrixProps> = ({
 
                   <td className="border-y border-white/10 px-3 py-3 font-mono">
                     {r.estTokensPerSec > 0 ? (
-                      <span className="font-semibold text-violet-200">
-                        {r.estTokensPerSec.toFixed(1)} tok/s
-                      </span>
+                      <div>
+                        <span className="font-semibold text-violet-200">
+                          ~{r.estTokensPerSec.toFixed(1)} tok/s
+                        </span>
+                        <div className="text-[10px] text-slate-400">
+                          {r.gpuLayers}/{r.totalLayers} layers on GPU
+                        </div>
+                      </div>
                     ) : (
                       <span className="text-slate-500">—</span>
                     )}

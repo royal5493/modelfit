@@ -7,6 +7,7 @@ import {
   QuantCalculation,
   QuantId,
   QuantSpec,
+  RankedModelResult,
   RunCommandSet,
 } from '../types';
 
@@ -56,7 +57,12 @@ export const CONTEXT_OPTIONS: { value: ContextLength; label: string }[] = [
 ];
 
 const BYTES_PER_GIB = 1024 ** 3;
-const SYSTEM_RAM_BANDWIDTH_GB_S = 52; // Typical dual-channel DDR5 effective bandwidth
+/** Typical dual-channel DDR5 peak bandwidth (~60 GB/s) */
+const SYSTEM_RAM_BANDWIDTH_GB_S = 60;
+/** Effective sustained CPU memory bandwidth ratio during matvec */
+const SYSTEM_RAM_EFFICIENCY = 0.62;
+/** PCIe activation handoff latency penalty per token during hybrid GPU+CPU split (seconds) */
+const HYBRID_PCIE_OVERHEAD_SEC = 0.004;
 
 /**
  * Computes KV Cache memory in GB (GiB), respecting GQA (num_key_value_heads)
@@ -114,7 +120,8 @@ export interface ComputeOptions {
 }
 
 /**
- * Calculates fit matrix for all 5 quantization tiers.
+ * Calculates fit matrix for all 5 quantization tiers with exact GPU layer split
+ * and realistic DDR5 vs GPU VRAM bandwidth-based tokens/sec modeling.
  */
 export function calculateFitMatrix(opts: ComputeOptions): QuantCalculation[] {
   const { model, hardware, gpuCount, systemRamGb, contextLength, kvDtype } = opts;
@@ -133,13 +140,18 @@ export function calculateFitMatrix(opts: ComputeOptions): QuantCalculation[] {
   const usableOffloadRamGb = hardware.unifiedMemory ? 0 : systemRamGb * 0.72;
 
   const kvCacheGb = calculateKvCacheGb(model, contextLength, kvDtype);
+  const totalLayers = Math.max(1, model.numHiddenLayers);
+  const bwEfficiency = hardware.unifiedMemory ? 0.74 : 0.7;
+  const effectiveGpuBw = totalBandwidthGbS * bwEfficiency;
+  const effectiveRamBw = SYSTEM_RAM_BANDWIDTH_GB_S * SYSTEM_RAM_EFFICIENCY;
 
   return QUANT_SPECS.map((quant) => {
     const weightsBytes = (model.totalParamsB * 1e9 * quant.bitsPerWeight) / 8;
     const weightsGb = weightsBytes / BYTES_PER_GIB;
     const overheadGb = calculateOverheadGb(weightsGb, contextLength);
     const totalVramGb = weightsGb + kvCacheGb + overheadGb;
-    const vramUsagePercent = (totalVramGb / Math.max(0.1, usableVramGb)) * 100;
+    const vramUsagePercent =
+      usableVramGb > 0 ? (totalVramGb / usableVramGb) * 100 : 999;
 
     // Active bytes read per generated token (MoE-aware!)
     const activeWeightBytes = (model.activeParamsB * 1e9 * quant.bitsPerWeight) / 8;
@@ -147,60 +159,101 @@ export function calculateFitMatrix(opts: ComputeOptions): QuantCalculation[] {
     // Assume ~35% average context occupancy during interactive generation for KV read
     const activeReadGb = activeWeightGb + kvCacheGb * 0.35;
 
-    const bwEfficiency = hardware.unifiedMemory ? 0.74 : 0.7;
-
     let verdict: FitVerdict;
     let statusColor: 'green' | 'yellow' | 'red';
     let statusLabel: string;
     let statusDetail: string;
     let offloadPercent = 0;
     let estTokensPerSec = 0;
+    let gpuLayers = totalLayers;
+    let ramOffloadGb = 0;
+    let layerSplitLabel = '';
+    let effectiveBandwidthGbS = effectiveGpuBw;
 
-    if (totalVramGb <= usableVramGb * 0.9) {
+    if (usableVramGb > 0 && totalVramGb <= usableVramGb * 0.9) {
       verdict = 'FIT';
       statusColor = 'green';
       statusLabel = 'Full GPU Fit';
-      statusDetail = `Runs 100% on ${hardware.unifiedMemory ? 'Unified GPU' : 'VRAM'} with ${(
+      gpuLayers = totalLayers;
+      estTokensPerSec = effectiveGpuBw / Math.max(0.05, activeReadGb);
+      statusDetail = `Runs 100% on ${hardware.unifiedMemory ? 'Unified GPU' : 'VRAM'} (${totalLayers}/${totalLayers} layers) with ${(
         usableVramGb - totalVramGb
       ).toFixed(1)} GB headroom`;
-      estTokensPerSec = (totalBandwidthGbS * bwEfficiency) / Math.max(0.05, activeReadGb);
-    } else if (totalVramGb <= usableVramGb) {
+      layerSplitLabel = `${totalLayers}/${totalLayers} layers on GPU`;
+    } else if (usableVramGb > 0 && totalVramGb <= usableVramGb) {
       verdict = 'TIGHT';
       statusColor = 'yellow';
       statusLabel = 'Tight VRAM Fit';
-      statusDetail = `Fits in VRAM (${(usableVramGb - totalVramGb).toFixed(
-        1
-      )} GB left) — close background GPU apps`;
-      estTokensPerSec =
-        ((totalBandwidthGbS * bwEfficiency) / Math.max(0.05, activeReadGb)) * 0.94;
+      gpuLayers = totalLayers;
+      estTokensPerSec = (effectiveGpuBw / Math.max(0.05, activeReadGb)) * 0.94;
+      effectiveBandwidthGbS = effectiveGpuBw * 0.94;
+      statusDetail = `Fits in VRAM (${totalLayers}/${totalLayers} layers, ${(
+        usableVramGb - totalVramGb
+      ).toFixed(1)} GB left) — close background GPU apps`;
+      layerSplitLabel = `${totalLayers}/${totalLayers} layers on GPU`;
     } else if (!hardware.unifiedMemory && totalVramGb <= usableVramGb + usableOffloadRamGb) {
       verdict = 'OFFLOAD';
       statusColor = 'yellow';
-      const overflowGb = totalVramGb - usableVramGb;
-      offloadPercent = Math.min(95, Math.max(5, Math.round((overflowGb / weightsGb) * 100)));
-      statusLabel = `Partial Offload (${offloadPercent}% RAM)`;
-      statusDetail = `Splits layers across GPU + ${overflowGb.toFixed(1)} GB System RAM`;
+      ramOffloadGb = Math.max(0.1, totalVramGb - usableVramGb);
 
-      const gpuFraction = Math.max(0.05, 1 - offloadPercent / 100);
-      const ramFraction = 1 - gpuFraction;
-      // Time per token = GPU active read time + RAM active read time (PCIe + DDR5 bottleneck)
-      const gpuTime = (activeReadGb * gpuFraction) / (totalBandwidthGbS * bwEfficiency);
-      const ramTime = (activeReadGb * ramFraction) / (SYSTEM_RAM_BANDWIDTH_GB_S * 0.65);
-      estTokensPerSec = 1 / Math.max(0.001, gpuTime + ramTime);
+      // Exact layer split: each layer holds its share of weights + KV cache
+      const availableForLayers = Math.max(0, usableVramGb - overheadGb);
+      const memPerLayer = Math.max(0.01, (weightsGb + kvCacheGb) / totalLayers);
+      gpuLayers =
+        usableVramGb > overheadGb
+          ? Math.max(0, Math.min(totalLayers - 1, Math.floor(availableForLayers / memPerLayer)))
+          : 0;
+      const ramLayers = totalLayers - gpuLayers;
+      const gpuFraction = gpuLayers / totalLayers;
+      const ramFraction = ramLayers / totalLayers;
+      offloadPercent = Math.min(100, Math.max(1, Math.round(ramFraction * 100)));
+
+      // Hybrid bandwidth model: GPU active bytes @ VRAM BW + RAM active bytes @ DDR5 BW + PCIe sync
+      const gpuTime =
+        gpuFraction > 0 ? (activeReadGb * gpuFraction) / Math.max(1, effectiveGpuBw) : 0;
+      const ramTime = (activeReadGb * ramFraction) / Math.max(1, effectiveRamBw);
+      const pciePenalty = gpuLayers > 0 && ramLayers > 0 ? HYBRID_PCIE_OVERHEAD_SEC : 0;
+      const totalTokenTime = Math.max(0.001, gpuTime + ramTime + pciePenalty);
+      estTokensPerSec = 1 / totalTokenTime;
+      effectiveBandwidthGbS = activeReadGb / totalTokenTime;
+
+      statusLabel =
+        gpuLayers > 0
+          ? `Hybrid (${gpuLayers}/${totalLayers} GPU)`
+          : 'CPU / RAM Only';
+      statusDetail =
+        gpuLayers > 0
+          ? `${gpuLayers}/${totalLayers} layers on GPU + ${ramOffloadGb.toFixed(
+              1
+            )} GB in DDR5 RAM (~${estTokensPerSec.toFixed(1)} tok/s)`
+          : `All ${totalLayers} layers in System RAM (${ramOffloadGb.toFixed(1)} GB)`;
+      layerSplitLabel = `${gpuLayers}/${totalLayers} layers on GPU · ~${estTokensPerSec.toFixed(
+        1
+      )} tok/s`;
     } else {
       verdict = 'NO_FIT';
       statusColor = 'red';
       statusLabel = 'Out of Memory';
+      gpuLayers = 0;
+      ramOffloadGb = 0;
       const deficit = totalVramGb - (usableVramGb + usableOffloadRamGb);
       statusDetail = hardware.unifiedMemory
         ? `Exceeds usable Unified Memory by ${deficit.toFixed(1)} GB`
         : `Exceeds VRAM + usable RAM by ${deficit.toFixed(1)} GB`;
       estTokensPerSec = 0;
+      effectiveBandwidthGbS = 0;
+      layerSplitLabel = 'Exceeds VRAM + RAM';
     }
 
     // Clamp unrealistic extreme speeds on tiny models due to kernel launch latency
     if (estTokensPerSec > 380) {
       estTokensPerSec = 380;
+    }
+
+    if (verdict === 'FIT' || verdict === 'TIGHT') {
+      layerSplitLabel = `${totalLayers}/${totalLayers} layers on GPU · ~${estTokensPerSec.toFixed(
+        1
+      )} tok/s`;
     }
 
     return {
@@ -217,6 +270,11 @@ export function calculateFitMatrix(opts: ComputeOptions): QuantCalculation[] {
       statusDetail,
       estTokensPerSec,
       offloadPercent,
+      gpuLayers,
+      totalLayers,
+      ramOffloadGb,
+      layerSplitLabel,
+      effectiveBandwidthGbS,
     };
   });
 }
@@ -231,11 +289,62 @@ export function getRecommendedQuant(results: QuantCalculation[]): QuantCalculati
   const tightFit = results.find((r) => r.verdict === 'TIGHT');
   if (tightFit) return tightFit;
 
+  const q4Offload = results.find((r) => r.verdict === 'OFFLOAD' && r.quant.id === 'Q4_K_M');
+  if (q4Offload) return q4Offload;
+
   const offload = results.find((r) => r.verdict === 'OFFLOAD');
   if (offload) return offload;
 
   // Fallback to Q4_K_M if nothing fits
   return results.find((r) => r.quant.id === 'Q4_K_M') ?? results[0];
+}
+
+/**
+ * Reverse Search: Ranks all models in the catalog for a user's hardware configuration.
+ */
+export function rankModelsForHardware(
+  models: ModelSpec[],
+  opts: Omit<ComputeOptions, 'model'>
+): RankedModelResult[] {
+  return models
+    .map((model) => {
+      const allQuants = calculateFitMatrix({ ...opts, model });
+      const bestQuant = getRecommendedQuant(allQuants);
+
+      const fitTier: RankedModelResult['fitTier'] =
+        bestQuant.verdict === 'FIT' || bestQuant.verdict === 'TIGHT'
+          ? 'FULL_GPU'
+          : bestQuant.verdict === 'OFFLOAD'
+          ? 'HYBRID'
+          : 'NO_FIT';
+
+      let score = 0;
+      if (fitTier !== 'NO_FIT') {
+        const tierBase =
+          bestQuant.verdict === 'FIT'
+            ? 1000
+            : bestQuant.verdict === 'TIGHT'
+            ? 920
+            : 420;
+        const paramScore = Math.log2(1 + model.totalParamsB) * 42;
+        const qualityBonus = (bestQuant.quant.qualityScore - 70) * 2.5;
+        const speedBonus = Math.min(
+          200,
+          Math.log2(1 + bestQuant.estTokensPerSec) * 34
+        );
+        const slowPenalty = bestQuant.estTokensPerSec < 5 ? -140 : 0;
+        score = tierBase + paramScore + qualityBonus + speedBonus + slowPenalty;
+      }
+
+      return {
+        model,
+        bestQuant,
+        allQuants,
+        score,
+        fitTier,
+      };
+    })
+    .sort((a, b) => b.score - a.score);
 }
 
 /**
@@ -256,12 +365,7 @@ export function buildRunCommands(
     : `hf.co/${repoId}:${quantId}`;
 
   const gpuLayersFlag =
-    selectedQuant.verdict === 'OFFLOAD'
-      ? Math.max(
-          1,
-          Math.round(model.numHiddenLayers * (1 - selectedQuant.offloadPercent / 100))
-        )
-      : 999;
+    selectedQuant.verdict === 'OFFLOAD' ? selectedQuant.gpuLayers : 999;
 
   const tpFlag = gpuCount > 1 ? ` --tensor-parallel-size ${gpuCount}` : '';
   const vllmQuantFlag =
@@ -275,7 +379,7 @@ export function buildRunCommands(
     ? `# Run with Ollama (auto-manages quantization & GPU layers)\nollama run ${ollamaModel}`
     : `# Pull GGUF directly from Hugging Face via Ollama\nollama run hf.co/${repoId}:${quantId}`;
 
-  const llamaCpp = `# Run with llama.cpp server (OpenAI-compatible API on :8080)\nllama-server -hf ${repoId}:${quantId} \\\n  --ctx-size ${contextLength} \\\n  --n-gpu-layers ${gpuLayersFlag} \\\n  --flash-attn --port 8080`;
+  const llamaCpp = `# Run with llama.cpp server (${selectedQuant.gpuLayers}/${selectedQuant.totalLayers} GPU layers, OpenAI-compatible API on :8080)\nllama-server -hf ${repoId}:${quantId} \\\n  --ctx-size ${contextLength} \\\n  --n-gpu-layers ${gpuLayersFlag} \\\n  --flash-attn --port 8080`;
 
   const vllm = `# Serve high-throughput API with vLLM\nvllm serve ${repoId}${tpFlag}${vllmQuantFlag} \\\n  --max-model-len ${Math.min(contextLength, model.maxPositionEmbeddings)} \\\n  --gpu-memory-utilization 0.90`;
 
