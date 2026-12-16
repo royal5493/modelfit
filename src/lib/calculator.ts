@@ -1,7 +1,10 @@
 import {
+  ClusterCalculation,
+  ClusterConfig,
   ContextLength,
   FitVerdict,
   HardwareProfile,
+  InterconnectType,
   KvCacheDtype,
   ModelSpec,
   QuantCalculation,
@@ -408,4 +411,156 @@ outputs = model.generate(**inputs, max_new_tokens=256)
 print(tokenizer.decode(outputs[0], skip_special_tokens=True))`;
 
   return { ollama, llamaCpp, vllm, transformers };
+}
+
+/**
+ * Computes Multi-GPU & Apple Mac Studio Cluster pooled VRAM, tensor-parallel scaling
+ * efficiency (NVLink ~0.92 vs PCIe ~0.78 vs Thunderbolt ~0.82), aggregate memory bandwidth,
+ * and generates exact multi-GPU vLLM, llama-server, and distributed launch commands.
+ */
+export function calculateClusterFit(config: ClusterConfig): ClusterCalculation {
+  const { mode, hardware, nodeCount, interconnect, model, quantId, contextLength, kvDtype } =
+    config;
+
+  const quant = QUANT_SPECS.find((q) => q.id === quantId) ?? QUANT_SPECS[3];
+  const isAppleCluster = mode === 'apple-cluster' || hardware.unifiedMemory;
+
+  const usableRatio = isAppleCluster ? (hardware.usableRatio ?? 0.75) : 0.96;
+  const perGpuVramGb = hardware.vramGb;
+  const perGpuUsableVramGb = perGpuVramGb * usableRatio;
+  const pooledRawVramGb = perGpuVramGb * nodeCount;
+  const pooledUsableVramGb = perGpuUsableVramGb * nodeCount;
+
+  // Tensor-parallel scaling efficiency accounting for interconnect overhead per GPU
+  // NVLink ~0.92 per-GPU scaling vs PCIe ~0.78 vs Thunderbolt 5 / RDMA ~0.82
+  const perHopFactor: Record<InterconnectType, number> = {
+    nvlink: 0.92,
+    pcie: 0.78,
+    thunderbolt: 0.82,
+  };
+
+  let scalingEfficiency = 1.0;
+  if (nodeCount > 1) {
+    const baseEff = perHopFactor[interconnect];
+    // Slight logarithmic communication penalty at 4x and 8x nodes
+    const topoPenalty = nodeCount === 2 ? 1.0 : nodeCount === 4 ? 0.96 : 0.91;
+    scalingEfficiency = Number((baseEff * topoPenalty).toFixed(3));
+  }
+
+  const aggregateBandwidthGbS = hardware.bandwidthGbS * nodeCount * scalingEfficiency;
+  const bwEfficiency = isAppleCluster ? 0.74 : 0.7;
+  const effectiveBandwidthGbS = aggregateBandwidthGbS * bwEfficiency;
+
+  const weightsBytes = (model.totalParamsB * 1e9 * quant.bitsPerWeight) / 8;
+  const weightsGb = weightsBytes / BYTES_PER_GIB;
+  const kvCacheGb = calculateKvCacheGb(model, contextLength, kvDtype);
+  // Multi-GPU adds small NCCL / all-reduce communication buffer overhead per GPU
+  const commOverheadGb = nodeCount > 1 ? 0.25 * nodeCount : 0;
+  const overheadGb = calculateOverheadGb(weightsGb, contextLength) + commOverheadGb;
+  const totalMemoryGb = weightsGb + kvCacheGb + overheadGb;
+
+  const perGpuLoadGb = totalMemoryGb / nodeCount;
+  const perGpuUsagePercent =
+    perGpuUsableVramGb > 0 ? (perGpuLoadGb / perGpuUsableVramGb) * 100 : 999;
+
+  // Active bytes read per generated token (MoE-aware)
+  const activeWeightBytes = (model.activeParamsB * 1e9 * quant.bitsPerWeight) / 8;
+  const activeWeightGb = activeWeightBytes / BYTES_PER_GIB;
+  const activeReadGb = activeWeightGb + kvCacheGb * 0.35;
+
+  let verdict: FitVerdict;
+  let statusColor: 'green' | 'yellow' | 'red';
+  let statusLabel: string;
+  let statusDetail: string;
+  let estTokensPerSec = 0;
+
+  if (pooledUsableVramGb > 0 && totalMemoryGb <= pooledUsableVramGb * 0.9) {
+    verdict = 'FIT';
+    statusColor = 'green';
+    statusLabel = `Fits ${nodeCount}× Cluster`;
+    estTokensPerSec = effectiveBandwidthGbS / Math.max(0.05, activeReadGb);
+    statusDetail = `${perGpuLoadGb.toFixed(1)} GB / ${perGpuUsableVramGb.toFixed(
+      1
+    )} GB usable per ${isAppleCluster ? 'node' : 'GPU'} (${(
+      pooledUsableVramGb - totalMemoryGb
+    ).toFixed(1)} GB pooled headroom)`;
+  } else if (pooledUsableVramGb > 0 && totalMemoryGb <= pooledUsableVramGb) {
+    verdict = 'TIGHT';
+    statusColor = 'yellow';
+    statusLabel = 'Tight Cluster Fit';
+    estTokensPerSec = (effectiveBandwidthGbS / Math.max(0.05, activeReadGb)) * 0.93;
+    statusDetail = `${perGpuLoadGb.toFixed(1)} GB per ${
+      isAppleCluster ? 'node' : 'GPU'
+    } — ${(pooledUsableVramGb - totalMemoryGb).toFixed(
+      1
+    )} GB headroom remaining; consider Q8_0 KV cache`;
+  } else {
+    verdict = 'NO_FIT';
+    statusColor = 'red';
+    statusLabel = 'Exceeds Pooled VRAM';
+    const deficit = totalMemoryGb - pooledUsableVramGb;
+    statusDetail = `Needs ${deficit.toFixed(1)} GB more pooled VRAM — add more ${
+      isAppleCluster ? 'Mac Studio nodes' : 'GPUs'
+    } or drop quantization`;
+    estTokensPerSec = 0;
+  }
+
+  if (estTokensPerSec > 480) {
+    estTokensPerSec = 480;
+  }
+
+  const totalTdpWatts = (hardware.tdpWatts ?? (isAppleCluster ? 140 : 300)) * nodeCount;
+
+  // Generate exact multi-GPU commands
+  const splitRatio = Array.from({ length: nodeCount }, () => '1').join(',');
+  const vllmQuantFlag =
+    quantId === 'FP16'
+      ? ' --dtype bfloat16'
+      : quantId === 'Q8_0'
+      ? ' --quantization fp8'
+      : ' --quantization bitsandbytes --load-format bitsandbytes';
+  const ncclHint =
+    !isAppleCluster && nodeCount > 1 && interconnect === 'pcie'
+      ? 'NCCL_P2P_DISABLE=0 NCCL_IB_DISABLE=1 '
+      : '';
+
+  const vllm = isAppleCluster
+    ? `# vLLM is CUDA/ROCm-focused; on Apple Silicon clusters use MLX Distributed or llama.cpp RPC below.\n# Equivalent Linux CUDA command for ${nodeCount}x TP:\nvllm serve ${model.repoId} \\\n  --tensor-parallel-size ${nodeCount}${vllmQuantFlag} \\\n  --max-model-len ${Math.min(contextLength, model.maxPositionEmbeddings)} \\\n  --gpu-memory-utilization 0.90`
+    : `# Multi-GPU Tensor Parallelism with vLLM (${nodeCount}× ${hardware.name}, ${interconnect.toUpperCase()})\n${ncclHint}vllm serve ${model.repoId} \\\n  --tensor-parallel-size ${nodeCount}${vllmQuantFlag} \\\n  --max-model-len ${Math.min(contextLength, model.maxPositionEmbeddings)} \\\n  --gpu-memory-utilization 0.90`;
+
+  const llamaServer = isAppleCluster
+    ? `# Distributed llama.cpp across ${nodeCount}× ${hardware.name} via RPC (Thunderbolt 5 / LAN)\n# On worker nodes 2..${nodeCount}: rpc-server --host 0.0.0.0 --port 50052\nllama-server -hf ${model.repoId}:${quantId} \\\n  --ctx-size ${contextLength} \\\n  --n-gpu-layers 999 \\\n  --tensor-split ${splitRatio} \\\n  --rpc ${Array.from({ length: Math.max(1, nodeCount - 1) }, (_, i) => `10.0.0.${i + 2}:50052`).join(',')} \\\n  --flash-attn --port 8080`
+    : `# Multi-GPU llama-server with balanced tensor split (${nodeCount}× ${hardware.name})\nllama-server -hf ${model.repoId}:${quantId} \\\n  --ctx-size ${contextLength} \\\n  --n-gpu-layers 999 \\\n  --split-mode ${interconnect === 'nvlink' ? 'row' : 'layer'} \\\n  --tensor-split ${splitRatio} \\\n  --flash-attn --port 8080`;
+
+  const distributed = isAppleCluster
+    ? `# Apple Silicon Cluster with MLX Distributed (JACCL / MPI over Thunderbolt 5)\nmlx.launch --hostfile hosts.json --backend ring \\\n  python -m mlx_lm.server --model ${model.repoId} --port 8080`
+    : `# Alternative: SGLang Multi-GPU Server (${nodeCount}× TP)\npython3 -m sglang.launch_server \\\n  --model-path ${model.repoId} \\\n  --tp ${nodeCount} \\\n  --context-length ${Math.min(contextLength, model.maxPositionEmbeddings)} \\\n  --port 30000`;
+
+  return {
+    nodeCount,
+    pooledRawVramGb,
+    pooledUsableVramGb,
+    perGpuVramGb,
+    perGpuUsableVramGb,
+    perGpuLoadGb,
+    perGpuUsagePercent,
+    scalingEfficiency,
+    aggregateBandwidthGbS,
+    effectiveBandwidthGbS,
+    weightsGb,
+    kvCacheGb,
+    overheadGb,
+    totalMemoryGb,
+    verdict,
+    statusColor,
+    statusLabel,
+    statusDetail,
+    estTokensPerSec,
+    totalTdpWatts,
+    commands: {
+      vllm,
+      llamaServer,
+      distributed,
+    },
+  };
 }

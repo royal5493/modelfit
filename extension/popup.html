@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ModelFit — My PC Hardware</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        width: 340px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+        color: #f8fafc;
+        background:
+          radial-gradient(ellipse 90% 70% at 15% 10%, rgba(124, 58, 237, 0.32), transparent 60%),
+          radial-gradient(ellipse 75% 65% at 88% 20%, rgba(245, 158, 11, 0.2), transparent 55%),
+          #08060f;
+        padding: 16px;
+      }
+      .card {
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        border-radius: 18px;
+        padding: 14px;
+        backdrop-filter: blur(20px);
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2);
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 12px;
+      }
+      .title {
+        font-size: 16px;
+        font-weight: 800;
+        letter-spacing: -0.02em;
+      }
+      .title span {
+        background: linear-gradient(90deg, #c4b5fd, #fde68a);
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+      }
+      .ver {
+        font-size: 10px;
+        font-weight: 700;
+        padding: 2px 8px;
+        border-radius: 999px;
+        border: 1px solid rgba(167, 139, 250, 0.4);
+        background: rgba(139, 92, 246, 0.2);
+        color: #ddd6fe;
+      }
+      label {
+        display: block;
+        font-size: 11px;
+        font-weight: 600;
+        color: #cbd5e1;
+        margin: 10px 0 4px;
+      }
+      select,
+      input[type="text"],
+      input[type="number"] {
+        width: 100%;
+        padding: 8px 10px;
+        border-radius: 10px;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: rgba(0, 0, 0, 0.45);
+        color: #fff;
+        font-size: 12px;
+        outline: none;
+      }
+      select:focus,
+      input:focus {
+        border-color: rgba(167, 139, 250, 0.7);
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      .check-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 10px;
+        font-size: 11px;
+        color: #cbd5e1;
+      }
+      .btn {
+        margin-top: 14px;
+        width: 100%;
+        padding: 9px 12px;
+        border: none;
+        border-radius: 12px;
+        font-size: 12px;
+        font-weight: 700;
+        color: #fff;
+        cursor: pointer;
+        background: linear-gradient(90deg, #7c3aed, #d946ef, #f59e0b);
+        box-shadow: 0 8px 20px -6px rgba(124, 58, 237, 0.65);
+      }
+      .btn:hover {
+        filter: brightness(1.08);
+      }
+      .status {
+        margin-top: 8px;
+        text-align: center;
+        font-size: 11px;
+        min-height: 15px;
+        color: #6ee7b7;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div class="header">
+        <div class="title">Model<span>Fit</span></div>
+        <span class="ver">v0.3.0</span>
+      </div>
+
+      <label for="gpuPreset">GPU / Apple Silicon Preset</label>
+      <select id="gpuPreset"></select>
+
+      <label for="gpuName">Display Name</label>
+      <input id="gpuName" type="text" placeholder="e.g. RTX 5050 Laptop" />
+
+      <div class="grid">
+        <div>
+          <label for="vramGb">VRAM / Unified (GB)</label>
+          <input id="vramGb" type="number" min="2" max="512" step="1" />
+        </div>
+        <div>
+          <label for="ramGb">System RAM (GB)</label>
+          <input id="ramGb" type="number" min="4" max="512" step="4" />
+        </div>
+      </div>
+
+      <div class="grid">
+        <div>
+          <label for="bandwidthGbS">Bandwidth (GB/s)</label>
+          <input id="bandwidthGbS" type="number" min="50" max="4000" step="10" />
+        </div>
+        <div>
+          <label for="webUrl">ModelFit Web URL</label>
+          <input id="webUrl" type="text" placeholder="http://localhost:5173" />
+        </div>
+      </div>
+
+      <label class="check-row">
+        <input id="unifiedMemory" type="checkbox" />
+        <span>Apple Silicon Unified Memory (75% GPU budget)</span>
+      </label>
+
+      <button id="saveBtn" class="btn" type="button">Save &amp; Update HF Badges</button>
+      <div id="status" class="status"></div>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

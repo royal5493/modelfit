@@ -15,7 +15,7 @@ export type ModelCategory =
   | 'MoE'
   | 'Lightweight';
 
-export type AppMode = 'checker' | 'reverse';
+export type AppMode = 'checker' | 'reverse' | 'finetune' | 'cluster' | 'benchmarks';
 
 export interface HardwareProfile {
   id: string;
@@ -106,4 +106,111 @@ export interface RunCommandSet {
   llamaCpp: string;
   vllm: string;
   transformers: string;
+}
+
+// ===================== Multi-GPU & Cluster Planner =====================
+export type InterconnectType = 'nvlink' | 'pcie' | 'thunderbolt';
+
+export interface ClusterConfig {
+  mode: 'discrete' | 'apple-cluster';
+  hardware: HardwareProfile;
+  nodeCount: 1 | 2 | 4 | 8;
+  interconnect: InterconnectType;
+  model: ModelSpec;
+  quantId: QuantId;
+  contextLength: ContextLength;
+  kvDtype: KvCacheDtype;
+}
+
+export interface ClusterCalculation {
+  nodeCount: number;
+  pooledRawVramGb: number;
+  pooledUsableVramGb: number;
+  perGpuVramGb: number;
+  perGpuUsableVramGb: number;
+  perGpuLoadGb: number;
+  perGpuUsagePercent: number;
+  scalingEfficiency: number; // e.g., 0.92 NVLink, 0.78 PCIe, 0.82 TB5
+  aggregateBandwidthGbS: number;
+  effectiveBandwidthGbS: number;
+  weightsGb: number;
+  kvCacheGb: number;
+  overheadGb: number;
+  totalMemoryGb: number;
+  verdict: FitVerdict;
+  statusColor: 'green' | 'yellow' | 'red';
+  statusLabel: string;
+  statusDetail: string;
+  estTokensPerSec: number;
+  totalTdpWatts: number;
+  commands: {
+    vllm: string;
+    llamaServer: string;
+    distributed: string;
+  };
+}
+
+// ===================== Fine-Tuning / LoRA / QLoRA =====================
+export type FineTuneMethod = 'qlora' | 'lora' | 'full';
+export type FineTuneOptimizer = 'adamw_8bit' | 'adamw_fp32' | 'sgd_lion';
+export type TargetModulesScope = 'qv' | 'all-linear';
+export type LoraRank = 8 | 16 | 32 | 64 | 128;
+
+export interface FineTuneInput {
+  model: ModelSpec;
+  usableVramGb: number;
+  method: FineTuneMethod;
+  optimizer: FineTuneOptimizer;
+  loraRank: LoraRank;
+  targetModules: TargetModulesScope;
+  microBatchSize: number;
+  seqLength: number;
+  gradientCheckpointing: boolean;
+}
+
+export interface FineTuneBreakdown {
+  weightsGb: number;
+  gradientsGb: number;
+  optimizerGb: number;
+  activationsGb: number;
+  activationsNoCkptGb: number;
+  activationSavingsGb: number;
+  cudaOverheadGb: number;
+  totalVramGb: number;
+  usableVramGb: number;
+  vramUsagePercent: number;
+  trainableParamsM: number;
+  trainablePercent: number;
+  verdict: 'FIT' | 'TIGHT' | 'NO_FIT';
+  statusColor: 'green' | 'yellow' | 'red';
+  statusLabel: string;
+  statusDetail: string;
+  snippets: {
+    unsloth: string;
+    trl: string;
+    axolotl: string;
+  };
+}
+
+// ===================== Crowdsourced Benchmarks =====================
+export type BenchmarkRuntime = 'llama.cpp' | 'Ollama' | 'vLLM' | 'MLX' | 'ModelFit CLI';
+
+export interface BenchmarkEntry {
+  id: string;
+  gpuName: string;
+  vendor: HardwareVendor;
+  vramGb: number;
+  systemRamGb: number;
+  modelName: string;
+  repoId: string;
+  quant: QuantId;
+  contextLength: number;
+  runtime: BenchmarkRuntime;
+  tokensPerSec: number;
+  promptTokPerSec?: number;
+  measuredBandwidthGbS?: number;
+  os: string;
+  submittedAt: string;
+  isLocalImport?: boolean;
+  notes?: string;
 }

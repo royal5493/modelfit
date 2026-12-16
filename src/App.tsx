@@ -18,6 +18,9 @@ import { HardwareSelector } from './components/HardwareSelector';
 import { FitMatrix } from './components/FitMatrix';
 import { RunCommands } from './components/RunCommands';
 import { ReverseSearch } from './components/ReverseSearch';
+import { FineTuneCalculator } from './components/FineTuneCalculator';
+import { ClusterPlanner } from './components/ClusterPlanner';
+import { BenchmarksView } from './components/BenchmarksView';
 
 function guessBandwidthFromVram(vramGb: number): number {
   if (vramGb >= 48) return 960;
@@ -59,6 +62,12 @@ export function App() {
     const modeParam = params.get('mode')?.toLowerCase();
     if (modeParam === 'reverse' || modeParam === 'recommend') {
       setMode('reverse');
+    } else if (modeParam === 'finetune' || modeParam === 'lora' || modeParam === 'qlora') {
+      setMode('finetune');
+    } else if (modeParam === 'cluster' || modeParam === 'multigpu') {
+      setMode('cluster');
+    } else if (modeParam === 'benchmarks' || modeParam === 'bench') {
+      setMode('benchmarks');
     }
 
     const gpuParam = params.get('gpu')?.toLowerCase();
@@ -196,6 +205,27 @@ export function App() {
             onChangeKvDtype={setKvDtype}
             onInspectModel={handleInspectFromReverse}
           />
+        ) : mode === 'finetune' ? (
+          <FineTuneCalculator
+            selectedModel={selectedModel}
+            onSelectModel={(m) => {
+              setSelectedModel(m);
+              setUserQuantId(null);
+            }}
+            effectiveHardware={effectiveHardware}
+            gpuCount={isCustomMode ? 1 : gpuCount}
+            onSelectHardware={(hw) => {
+              setSelectedHardware(hw);
+              setIsCustomMode(false);
+            }}
+          />
+        ) : mode === 'cluster' ? (
+          <ClusterPlanner
+            initialModel={selectedModel}
+            initialHardware={effectiveHardware}
+          />
+        ) : mode === 'benchmarks' ? (
+          <BenchmarksView />
         ) : (
           <>
             {/* Hero Verdict Banner */}
@@ -317,7 +347,7 @@ export function App() {
         <footer className="flex flex-wrap items-center justify-between gap-2 pb-6 pt-2 text-xs text-slate-500">
           <span className="flex items-center gap-1.5">
             <Cpu className="h-3.5 w-3.5 text-violet-400" />
-            ModelFit v0.2.0 • Open-Source MIT • GQA, MoE &amp; Hybrid Offload Engine
+            ModelFit v0.3.0 • Open-Source MIT • Inference, LoRA/QLoRA, Multi-GPU &amp; Benchmarks
           </span>
           <span className="flex items-center gap-1.5">
             <Layers className="h-3.5 w-3.5 text-amber-400" />
@@ -342,9 +372,9 @@ export function App() {
                   <Terminal className="h-4 w-4 text-amber-200" />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-white">ModelFit CLI Companion v0.2</h3>
+                  <h3 className="text-base font-bold text-white">ModelFit CLI Companion v0.3</h3>
                   <p className="text-xs text-slate-400">
-                    Auto-detects your local GPU, VRAM &amp; RAM right in the terminal
+                    Auto-detects your local GPU, runs local benchmarks &amp; recommends LLMs
                   </p>
                 </div>
               </div>
@@ -364,7 +394,10 @@ export function App() {
                 (Apple Silicon), or Linux:
               </p>
               <pre className="overflow-x-auto rounded-2xl border border-white/15 bg-black/60 p-4 font-mono text-[11px] leading-relaxed text-amber-100">
-{`# Reverse Search: Recommend the best models for THIS PC
+{`# NEW in v0.3.0: Run local memory-bandwidth & token throughput benchmark
+python cli/modelfit_cli.py bench
+
+# Reverse Search: Recommend the best models for THIS PC
 python cli/modelfit_cli.py recommend --category coding --context 8192
 
 # Auto-detect local GPU/VRAM/RAM and test any Hugging Face model
@@ -375,7 +408,7 @@ python cli/modelfit_cli.py deepseek-ai/DeepSeek-R1-Distill-Qwen-32B --open
 
 # Or install globally as the 'modelfit' command
 pip install -e ./cli
-modelfit recommend`}
+modelfit bench`}
               </pre>
             </div>
           </div>
